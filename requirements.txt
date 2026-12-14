@@ -1,4 +1,6 @@
 yt-dlp[default]
 faster-whisper
 numpy
+customtkinter
+pillow
 pyinstaller

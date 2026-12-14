@@ -13,7 +13,7 @@ permissions:
 jobs:
   build:
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 150
     env:
       PYTHONUTF8: "1"
     steps:
@@ -55,6 +55,8 @@ jobs:
             --collect-all faster_whisper --collect-all ctranslate2 --collect-all av `
             --collect-all onnxruntime --collect-all tokenizers `
             --collect-all yt_dlp_ejs --collect-submodules yt_dlp `
+            --collect-all customtkinter --add-data "app\ai_worker.py;." `
+            --hidden-import ai --hidden-import dub --hidden-import separation --hidden-import voice_script `
             app\main.py
           Copy-Item -Recurse bin dist\VideoCutter\bin
           Copy-Item app\icon.ico, app\version.txt dist\VideoCutter\
@@ -67,6 +69,21 @@ jobs:
           Get-Content $out
           if (-not (Select-String -Path $out -Pattern "SELFTEST OK" -Quiet)) { exit 1 }
 
+      - name: Self-test UI (screenshot)
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $p = Start-Process -FilePath dist\VideoCutter\VideoCutter.exe -ArgumentList "--selftest-ui", "$env:RUNNER_TEMP\ui.png" -Wait -PassThru
+          if (-not (Test-Path "$env:RUNNER_TEMP\ui.png")) { Write-Host "UI SCREENSHOT MISSING"; exit 1 }
+          Write-Host "UI OK"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ui-screenshot
+          path: ${{ runner.temp }}/ui.png
+          retention-days: 14
+
       - name: Self-test voice removal (CPU)
         shell: pwsh
         timeout-minutes: 25
@@ -75,6 +92,25 @@ jobs:
           $p = Start-Process -FilePath dist\VideoCutter\VideoCutter.exe -ArgumentList "--selftest-sep", $out -Wait -PassThru
           Get-Content $out
           if (-not (Select-String -Path $out -Pattern "SEPTEST OK" -Quiet)) { exit 1 }
+
+      - name: Self-test AI pipeline (CPU, small models)
+        shell: pwsh
+        timeout-minutes: 75
+        continue-on-error: true
+        run: |
+          New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\ai" | Out-Null
+          $out = "$env:RUNNER_TEMP\ai\aitest.txt"
+          $p = Start-Process -FilePath dist\VideoCutter\VideoCutter.exe -ArgumentList "--selftest-ai", $out -Wait -PassThru
+          Get-Content $out
+          Get-Content "$env:LOCALAPPDATA\VideoCutter\log.txt" -Tail 60 -ErrorAction SilentlyContinue
+          if (-not (Select-String -Path $out -Pattern "AITEST OK" -Quiet)) { exit 1 }
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ai-test
+          path: ${{ runner.temp }}/ai
+          retention-days: 14
 
       - name: Build installer
         shell: pwsh

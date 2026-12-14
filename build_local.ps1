@@ -42,6 +42,8 @@ Write-Host "Збираю програму..."
     --collect-all faster_whisper --collect-all ctranslate2 --collect-all av `
     --collect-all onnxruntime --collect-all tokenizers `
     --collect-all yt_dlp_ejs --collect-submodules yt_dlp `
+    --collect-all customtkinter --add-data "app\ai_worker.py;." `
+    --hidden-import ai --hidden-import dub --hidden-import separation --hidden-import voice_script `
     app\main.py
 Copy-Item -Recurse -Force bin dist\VideoCutter\bin
 Copy-Item -Force app\icon.ico, app\version.txt dist\VideoCutter\

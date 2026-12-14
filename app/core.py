@@ -6,6 +6,8 @@ import shutil
 import subprocess
 import sys
 import time
+
+import numpy as np
 from pathlib import Path
 
 IS_WIN = os.name == "nt"
@@ -146,14 +148,23 @@ class Job:
 
 def ffprobe_info(path) -> dict:
     out = subprocess.run(
-        ["ffprobe", "-v", "error", "-show_entries", "format=duration:stream=codec_type,width,height",
+        ["ffprobe", "-v", "error", "-show_entries",
+         "format=duration:stream=codec_type,width,height,r_frame_rate,avg_frame_rate",
          "-of", "json", str(path)],
         capture_output=True, creationflags=NO_WINDOW, check=True).stdout
     j = json.loads(out)
-    info = {"duration": float(j["format"]["duration"]), "width": 0, "height": 0, "audio": False}
+    info = {"duration": float(j["format"]["duration"]), "width": 0, "height": 0, "audio": False, "fps": 25.0}
     for s in j.get("streams", []):
         if s.get("codec_type") == "video" and not info["width"]:
             info["width"], info["height"] = s.get("width", 0), s.get("height", 0)
+            for key in ("avg_frame_rate", "r_frame_rate"):
+                try:
+                    a, b = (s.get(key) or "0/0").split("/")
+                    if float(b) > 0 and 5 < float(a) / float(b) < 121:
+                        info["fps"] = float(a) / float(b)
+                        break
+                except ValueError:
+                    pass
         if s.get("codec_type") == "audio":
             info["audio"] = True
     return info
@@ -426,7 +437,7 @@ def _gaps(segments, lo, hi):
             c = (a["end"] + b["start"]) / 2
             if lo < c < hi:
                 # пауза між реченнями цінніша
-                bonus = 0.6 if re.search(r"[.!?…]$", a.get("word", "").strip()) else 0.0
+                bonus = 0.6 if re.search(r"[.!?…]$", (a.get("word") or a.get("text") or "").strip()) else 0.0
                 out.append((c, g + bonus))
     return out
 
@@ -469,7 +480,9 @@ def plan_parts(segments, start, end, mode, value):
     return [(round(a, 3), round(b, 3)) for a, b in zip(bounds, bounds[1:])]
 
 
-# ---------------------------------------------------------------- кодування частин
+
+
+# ---------------------------------------------------------------- допоміжне
 
 def find_font() -> Path | None:
     cands = []
@@ -484,84 +497,70 @@ def find_font() -> Path | None:
     return None
 
 
-def encode_part(src, s, e, out_path: Path, idx, total_parts, src_info, opts, job: Job, progress):
-    """opts: vertical(bool), label(bool), workdir(Path)."""
-    wd = opts["workdir"]
-    w, h = src_info["width"] or 1280, src_info["height"] or 720
-    chain = []
-    if opts.get("vertical"):
-        chain.append("[0:v]split[a][b];"
-                     "[a]scale=540:960:force_original_aspect_ratio=increase,crop=540:960,boxblur=20:2,"
-                     "scale=1080:1920,setsar=1[bg];"
-                     "[b]scale=1080:1920:force_original_aspect_ratio=decrease,setsar=1[fg];"
-                     "[bg][fg]overlay=(W-w)/2:(H-h)/2[v0]")
-        out_h = 1920
-    else:
-        chain.append("[0:v]scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1[v0]")
-        out_h = h - h % 2
-    last = "v0"
-    if opts.get("label") and opts.get("font"):
-        (wd / "_label.txt").write_text(f"Частина {idx}/{total_parts}", encoding="utf-8")
-        fs = max(24, int(out_h * (0.04 if opts.get("vertical") else 0.06)))
-        y = "h*0.09" if opts.get("vertical") else "h*0.05"
-        chain.append(f"[v0]drawtext=fontfile=_font.ttf:textfile=_label.txt:fontsize={fs}:fontcolor=white:"
-                     f"borderw={max(2, fs // 14)}:bordercolor=black@0.85:x=(w-tw)/2:y={y}[v1]")
-        last = "v1"
-    dur = e - s
-    cmd = ["ffmpeg", "-nostdin", "-y", "-v", "error", "-progress", "pipe:1", "-nostats",
-           "-ss", f"{s:.3f}", "-i", str(src), "-t", f"{dur:.3f}",
-           "-filter_complex", ";".join(chain), "-map", f"[{last}]"]
-    if src_info.get("audio"):
-        cmd += ["-map", "0:a:0", "-c:a", "aac", "-b:a", "160k", "-ar", "48000"]
-    cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
-            "-movflags", "+faststart", str(out_path)]
-    job.run(cmd, cwd=str(wd), on_progress=progress, total=dur)
-
-
-def make_cover(video: Path, out: Path, job: Job):
-    job.run(["ffmpeg", "-nostdin", "-y", "-v", "error", "-ss", "1", "-i", str(video),
+def make_cover(video: Path, out: Path, job: Job, at=1.0):
+    job.run(["ffmpeg", "-nostdin", "-y", "-v", "error", "-ss", f"{at:.2f}", "-i", str(video),
              "-frames:v", "1", "-q:v", "2", str(out)])
 
 
-# ---------------------------------------------------------------- тексти
+def extract_audio(src, s, e, out: Path, job: Job, sr=44100, ch=2, fmt=None):
+    cmd = ["ffmpeg", "-nostdin", "-y", "-v", "error", "-ss", f"{s:.3f}", "-i", str(src), "-t", f"{e - s:.3f}",
+           "-vn", "-ac", str(ch), "-ar", str(sr)]
+    cmd += ["-f", "f32le"] if fmt == "f32" else ["-c:a", "pcm_s16le"]
+    job.run(cmd + [str(out)])
 
-def segments_in(segments, s, e):
-    return [x for x in segments if x["start"] >= s - 0.5 and (x["start"] + x["end"]) / 2 < e]
+
+G_LABEL = {"male": "Ч", "female": "Ж"}
 
 
-def write_full_text(folder: Path, title, url, segments, parts):
+def write_full_text(folder: Path, title, url, lines, parts, genders):
     n = len(parts)
-    lines = [title, url or "", ""]
+    out = [title, url or "", ""]
     for k, (s, e) in enumerate(parts, 1):
-        lines.append(f"===== Частина {k}/{n}  ({fmt_ts(s)} – {fmt_ts(e)}) =====")
-        for x in segments_in(segments, s, e):
-            who = {1: "Ч", 2: "Ж"}.get(x.get("speaker"), "")
-            lines.append(f"[{fmt_ts(x['start'])}]{' ' + who + ':' if who else ''} {x['text']}")
-        lines.append("")
-    (folder / "Повний текст.txt").write_text("\n".join(lines), encoding="utf-8")
+        out.append(f"===== Частина {k}/{n}  ({fmt_ts(s)} – {fmt_ts(e)}) =====")
+        for ln in lines:
+            if s - 0.01 <= ln["start"] < e:
+                who = G_LABEL.get(genders.get(ln["speaker"]), "")
+                out.append(f"[{fmt_ts(ln['start'])}] S{ln['speaker']}{' ' + who if who else ''}: {ln['text']}")
+        out.append("")
+    (folder / "Повний текст.txt").write_text("\n".join(out), encoding="utf-8")
 
 
-def write_part_texts(pdir: Path, title, k, n, s, e, segs, hashtags):
+def write_part_texts(pdir: Path, title, k, n, s, e, plines, genders, seo, hashtags):
     body = [f"{title} — Частина {k}/{n}",
             f"В оригіналі: {fmt_ts(s)} – {fmt_ts(e)} (тривалість {fmt_ts(e - s, False)})", ""]
-    for x in segs:
-        who = {1: "Ч", 2: "Ж"}.get(x.get("speaker"), "")
-        body.append(f"[{fmt_ts(x['start'] - s, False)}]{' ' + who + ':' if who else ''} {x['text']}")
-    body += ["", "----- Лише текст -----", " ".join(x["text"] for x in segs)]
+    for ln in plines:
+        who = G_LABEL.get(genders.get(ln["speaker"]), "")
+        body.append(f"[{fmt_ts(ln['start'] - s, False)}] S{ln['speaker']}{' ' + who if who else ''}: {ln['text']}")
+    if any(ln.get("orig") and ln["orig"] != ln["text"] for ln in plines):
+        body += ["", "----- Оригінальний (розпізнаний) текст -----"]
+        body += [f"[{fmt_ts(ln['start'] - s, False)}] {ln.get('orig', ln['text'])}" for ln in plines]
     (pdir / "Текст.txt").write_text("\n".join(body), encoding="utf-8")
-    (pdir / "Опис для TikTok.txt").write_text(
-        f"{title} | Частина {k}/{n}\n{hashtags.strip()}\n", encoding="utf-8")
+    seo = seo or {}
+    head = seo.get("title") or f"{title} | Частина {k}/{n}"
+    tags = " ".join(seo.get("hashtags") or [])
+    extra = " ".join(t for t in (hashtags or "").split() if t not in tags)
+    desc = [head, "", seo.get("description", ""), "", f"Частина {k}/{n}", (tags + " " + extra).strip()]
+    (pdir / "Опис для TikTok.txt").write_text("\n".join(x for x in desc if x is not None).strip() + "\n",
+                                              encoding="utf-8")
 
 
-def extract_audio(src, s, e, out: Path, job: Job, sr=44100, ch=2):
-    job.run(["ffmpeg", "-nostdin", "-y", "-v", "error", "-ss", f"{s:.3f}", "-i", str(src), "-t", f"{e - s:.3f}",
-             "-vn", "-ac", str(ch), "-ar", str(sr), "-c:a", "pcm_s16le", str(out)])
+PROMPT_HEAD = """Ти — редактор діалогів для дубляжу. Нижче — розпізнаний текст ролика (поганий машинний переклад).
+Перепиши кожну репліку природною, живою мовою оригіналу (тією ж мовою, що й текст), виправ помилки розпізнавання,
+роди і відмінки. Правила: той самий формат «[номер] S<голос> (Ч/Ж): текст», та сама кількість і порядок реплік,
+довжина кожної репліки ±15% від оригіналу (озвучується в той самий час). Голос S міняй лише якщо зі змісту
+очевидно, що репліку каже інший персонаж. Без ремарок і емодзі. Відповідь — лише рядки у цьому форматі.
+Готовий результат вставте у файл «Перевірка тексту.txt» (якщо увімкнено перевірку тексту).
+
+"""
 
 
 # ---------------------------------------------------------------- головний конвеєр
 
 def process_item(item, opts, log, progress, job: Job) -> Path:
     """item: URL або шлях до файлу. progress(stage_text, fraction)."""
+    import ai
+    import dub
+    import separation
     import voice_script
     is_file = Path(item).is_file()
     root = output_root()
@@ -572,90 +571,242 @@ def process_item(item, opts, log, progress, job: Job) -> Path:
         url = ""
     else:
         url = item
-        progress("Отримую інформацію…", 0)
+        progress("Отримую інформацію", 0)
         info = fetch_info(url, log)
         title = info.get("title") or "video"
         folder = unique_dir(root, safe_name(title))
         log(f"Завантажую: {title}")
         src = download(url, folder, opts["quality"], log, lambda f: progress("Завантаження", f), job)
     log(f"Папка: {folder}")
+    work = folder / "_робоче"
+    work.mkdir(exist_ok=True)
 
     sinfo = ffprobe_info(src)
     start = min(max(0.0, opts.get("trim_start", 0)), sinfo["duration"] - 1)
     end = max(start + 1, sinfo["duration"] - max(0.0, opts.get("trim_end", 0)))
+    has_audio = sinfo["audio"]
+    want_dub = bool(opts.get("dub", True) and has_audio and opts.get("transcribe", True))
+    want_rewrite = bool(opts.get("rewrite", True) and has_audio and opts.get("transcribe", True))
+    want_sep = bool((opts.get("separate", True) or want_dub) and has_audio)
+    want_clean = bool(opts.get("clean_subs", True))
 
+    ai_ok = False
+    if want_dub or want_rewrite or want_clean or want_sep:
+        progress("Підготовка модулів ШІ", 0)
+        try:
+            ai.ensure(log, lambda f: progress("Підготовка модулів ШІ", f), job)
+            ai_ok = True
+        except Cancelled:
+            raise
+        except Exception as e:
+            log(f"Модулі ШІ недоступні: {str(e)[-400:]}")
+            log("Продовжую без переозвучки/переписування (лише нарізка).")
+            want_dub = want_rewrite = want_clean = False
+
+    # 1. вшиті субтитри / ватермарки
+    video = src
+    if want_clean and ai_ok:
+        progress("Прибираю вшиті субтитри", 0)
+        try:
+            res = ai.run("clean_subs", {"ffmpeg": shutil.which("ffmpeg") or "ffmpeg", "src": str(src),
+                                        "out": str(work / "чисте.mp4"), "width": sinfo["width"],
+                                        "height": sinfo["height"], "fps": sinfo["fps"],
+                                        "duration": sinfo["duration"], "venc": dub.video_encoder()},
+                         log, lambda f: progress("Прибираю вшиті субтитри", f), job)
+            if not res.get("skipped"):
+                video = work / "чисте.mp4"
+        except Cancelled:
+            raise
+        except Exception as e:
+            log(f"Не вдалося прибрати субтитри: {str(e)[-400:]}")
+
+    # 2. розпізнавання
     segments, language = [], lang_hint(opts.get("lang"))
-    if opts.get("transcribe", True) and sinfo["audio"]:
+    if opts.get("transcribe", True) and has_audio:
         progress("Розпізнавання тексту", 0)
         segments, language = transcribe(src, start, end, opts["model"], opts["lang"], log,
                                         lambda f: progress("Розпізнавання тексту", f), job)
         log(f"Розпізнано фраз: {len(segments)}")
+        _release_whisper()
+    if not segments:
+        want_dub = want_rewrite = False
 
-    parts = plan_parts(segments, start, end, opts["mode"], opts["value"])
-    n = len(parts)
-    log(f"Частин: {n}")
-
-    font = find_font() if opts.get("label") else None
-    if font:
-        shutil.copyfile(font, folder / "_font.ttf")
-    enc_opts = {"vertical": opts.get("vertical"), "label": bool(font), "font": font, "workdir": folder}
-    pdirs = []
-    for k, (s, e) in enumerate(parts, 1):
-        job.check()
-        pdir = folder / f"Частина {k:02d}"
-        pdir.mkdir(exist_ok=True)
-        pdirs.append(pdir)
-        out = pdir / f"Частина {k:02d}.mp4"
-        log(f"Частина {k}/{n}: {fmt_ts(s)} – {fmt_ts(e)}")
-        encode_part(src, s, e, out, k, n, sinfo, enc_opts, job,
-                    lambda f, k=k: progress(f"Нарізка {k}/{n}", f))
-        if opts.get("covers"):
-            make_cover(out, pdir / "Обкладинка.jpg", job)
-    for tmp in ("_font.ttf", "_label.txt"):
-        (folder / tmp).unlink(missing_ok=True)
-
-    # прибрати голос
-    separated = False
-    if opts.get("separate") and sinfo["audio"]:
-        import separation
-        items = []
-        for pdir, (s, e) in zip(pdirs, parts):
-            wav = pdir / "_audio.wav"
-            extract_audio(src, s, e, wav, job)
-            items.append({"input": wav, "vocals": pdir / "Голос оригіналу.wav",
-                          "instrumental": pdir / "Музика без голосу.wav"})
+    # 3. музика / голос (весь ролик одразу)
+    vocals_full = music_full = None
+    if want_sep:
+        full = work / "_звук.wav"
+        extract_audio(src, start, end, full, job)
         try:
-            separation.separate(items, opts.get("sep_model"), log,
-                                lambda f: progress("Прибираю голос", f), job)
-            separated = True
+            separation.separate([{"input": full, "vocals": work / "голос.wav", "instrumental": work / "музика.wav"}],
+                                opts.get("sep_model"), log, lambda f: progress("Відділяю голос від музики", f), job)
+            vocals_full, music_full = work / "голос.wav", work / "музика.wav"
         except Cancelled:
             raise
         except Exception as e:
-            log(f"Не вдалося прибрати голос: {str(e)[-500:]}")
+            log(f"Не вдалося відділити голос: {str(e)[-500:]}")
+            want_dub = False
         finally:
-            for it in items:
-                Path(it["input"]).unlink(missing_ok=True)
+            full.unlink(missing_ok=True)
 
-    # Ч/Ж і тексти
-    for k, (pdir, (s, e)) in enumerate(zip(pdirs, parts), 1):
+    # 4. хто говорить
+    lines, genders = [], {}
+    if segments:
+        voice_src = vocals_full or src
+        raw16 = work / "_голос16.f32"
+        if vocals_full:
+            extract_audio(vocals_full, 0, end - start, raw16, job, sr=16000, ch=1, fmt="f32")
+        else:
+            extract_audio(src, start, end, raw16, job, sr=16000, ch=1, fmt="f32")
+        words = [w for s in segments for w in (s.get("words") or [{"start": s["start"], "end": s["end"]}])]
+        labels = None
+        if ai_ok:
+            progress("Визначаю, хто говорить", 0)
+            try:
+                res = ai.run("speakers", {"audio": str(raw16),
+                                          "words": [[w["start"] - start, w["end"] - start] for w in words],
+                                          "spans": [[s["start"] - start, s["end"] - start] for s in segments],
+                                          "max_speakers": 4},
+                             log, lambda f: progress("Визначаю, хто говорить", f), job)
+                labels = res["labels"]
+            except Cancelled:
+                raise
+            except Exception as e:
+                log(f"Голоси не розділено ({str(e)[-300:]}), визначаю лише стать.")
+        audio16 = np.memmap(raw16, dtype=np.float32, mode="r")
+        if labels is None:  # запасний шлях: стать за висотою тону по фразах
+            labels = []
+            for s in segments:
+                a, b = int((s["start"] - start) * 16000), int((s["end"] - start) * 16000)
+                tmp = [dict(s)]
+                voice_script.assign_speakers(tmp, np.array(audio16[max(0, a):max(a, b)]), s["start"])
+                labels += [tmp[0]["speaker"] - 1] * len(s.get("words") or [1])
+        lines = dub.build_lines(segments, labels)
+        genders = dub.speaker_genders(lines, audio16, start)
+        del audio16
+        raw16.unlink(missing_ok=True)
+        log("Голоси: " + ", ".join(f"S{k} — {'жінка' if v == 'female' else 'чоловік'}" for k, v in genders.items()))
+        for ln in lines:
+            ln["orig"] = ln["text"]
+
+    # 5. частини (розріз між репліками)
+    parts = plan_parts(lines or segments, start, end, opts["mode"], opts["value"])
+    n = len(parts)
+    log(f"Частин: {n}")
+    part_lines = [[ln for ln in lines if s - 0.01 <= ln["start"] < e] for s, e in parts]
+
+    # 6. переписування тексту + SEO
+    if lines:
+        (folder / "Промпт для ШІ.txt").write_text(PROMPT_HEAD + dub.lines_text(lines, genders), encoding="utf-8")
+    seo = [{} for _ in parts]
+    if want_rewrite and ai_ok and lines:
+        progress("Переписую текст", 0)
+        try:
+            spk = {str(k): v for k, v in genders.items()}
+            res = ai.run("rewrite", {
+                "title": title, "language_name": LANG_NAMES.get(language, "Russian"), "speakers": spk,
+                "lines": [{"id": ln["id"], "speaker": ln["speaker"], "text": ln["text"]} for ln in lines],
+                "parts": [{"n": k, "ids": [ln["id"] for ln in pl]} for k, pl in enumerate(part_lines, 1)],
+                "small": opts.get("small_models", False)},
+                log, lambda f: progress("Переписую текст", f), job)
+            for ln in lines:
+                r = res["lines"].get(str(ln["id"]))
+                if r:
+                    ln["text"], ln["speaker"] = r["text"], int(r["speaker"])
+            seo = (res.get("seo") or []) + [{}] * n
+            seo = seo[:n]
+        except Cancelled:
+            raise
+        except Exception as e:
+            log(f"Не вдалося переписати текст: {str(e)[-400:]}. Лишаю розпізнаний.")
+
+    if lines and opts.get("review") and opts.get("review_cb"):
+        rp = folder / "Перевірка тексту.txt"
+        rp.write_text(dub.lines_text(lines, genders), encoding="utf-8")
+        log("Очікую перевірку тексту…")
+        opts["review_cb"](rp)
         job.check()
-        segs = segments_in(segments, s, e)
-        if segs and opts.get("script", True):
-            progress("Скрипт для озвучки", k / n)
-            vocals = pdir / "Голос оригіналу.wav"
-            if separated and vocals.exists():
-                audio = load_audio(vocals, 0, e - s, job)
-            else:
-                audio = load_audio(src, s, e, job)
-            voice_script.assign_speakers(segs, audio, s)
-            voice_script.write_script(pdir / "Скрипт для озвучки.txt", title, k, n, segs, s, language)
-        write_part_texts(pdir, title, k, n, s, e, segs, opts.get("hashtags", ""))
+        dub.parse_lines_text(rp.read_text(encoding="utf-8"), lines)
+        for k in {ln["speaker"] for ln in lines} - set(genders):
+            genders[k] = "male"
 
-    write_full_text(folder, title, url, segments, parts)
+    # 7. озвучка
+    tts = {}
+    if want_dub and ai_ok and lines:
+        voices = dub.assign_voices(genders, opts.get("male_voice", ai.MALE_VOICES[0]),
+                                   opts.get("female_voice", ai.FEMALE_VOICES[0]))
+        log("Озвучка: " + ", ".join(f"S{k} → {v}" for k, v in voices.items()))
+        tdir = work / "tts"
+        tdir.mkdir(exist_ok=True)
+        items = []
+        for ln in lines:
+            out = tdir / f"{ln['id']:05d}.wav"
+            tts[ln["id"]] = out
+            items.append({"text": ln["text"], "voice": voices.get(ln["speaker"], ai.MALE_VOICES[0]),
+                          "instruct": ai.TTS_INSTRUCT, "out": str(out)})
+        progress("Озвучую", 0)
+        try:
+            ai.run("tts", {"items": items, "language": language, "small": opts.get("small_models", False)},
+                   log, lambda f: progress("Озвучую", f), job)
+        except Cancelled:
+            raise
+        except Exception as e:
+            log(f"Озвучка не вдалася: {str(e)[-500:]}. Частини будуть з оригінальним звуком.")
+            tts = {}
+
+    # 8–10. підгонка, зведення, нарізка
+    font = find_font()
+    if font:
+        shutil.copyfile(font, work / "_font.ttf")
+    for k, ((s, e), pl) in enumerate(zip(parts, part_lines), 1):
+        job.check()
+        pdir = folder / f"Частина {k:02d}"
+        pdir.mkdir(exist_ok=True)
+        out = pdir / f"Частина {k:02d}.mp4"
+        log(f"Частина {k}/{n}: {fmt_ts(s)} – {fmt_ts(e)}")
+        hook = (seo[k - 1] or {}).get("title") if opts.get("title_hook", True) else None
+        ropts = {"vertical": opts.get("vertical", True), "font": font, "has_audio": has_audio,
+                 "label_text": f"Частина {k}/{n}" if opts.get("label") else None}
+        if music_full:
+            extract_audio(music_full, s - start, e - start, pdir / "Музика без голосу.wav", job)
+            extract_audio(vocals_full, s - start, e - start, pdir / "Голос оригіналу.wav", job)
+        audio_wav, freezes, total = None, [], e - s
+        if tts and pl:
+            voice, freezes, total = dub.fit_part(pl, s, e, tts, log)
+            music = dub.read_audio(pdir / "Музика без голосу.wav", ch=2) if music_full else None
+            mix = dub.stretch_music(music, freezes, total)
+            mix[:, 0] += voice[:mix.shape[0]]
+            mix[:, 1] += voice[:mix.shape[0]]
+            dub.write_wav(pdir / "Нова озвучка.wav", voice)
+            audio_wav = work / "_mix.wav"
+            dub.write_wav(audio_wav, np.clip(mix, -1, 1))
+        dub.render(video, s, e, out, work, ropts, job, lambda f, k=k: progress(f"Збираю частину {k}/{n}", f),
+                   audio_wav=audio_wav, freezes=freezes, total=total, title=hook)
+        if opts.get("covers", True):
+            make_cover(out, pdir / "Обкладинка.jpg", job, at=1.0)
+        write_part_texts(pdir, title, k, n, s, e, pl, genders, seo[k - 1], opts.get("hashtags", ""))
+        if pl and opts.get("script", True):
+            segs = [{"start": ln["start"], "end": ln["end"], "text": ln["text"],
+                     "speaker": 2 if genders.get(ln["speaker"]) == "female" else 1} for ln in pl]
+            voice_script.write_script(pdir / "Скрипт для озвучки.txt", title, k, n, segs, s, language)
+
+    write_full_text(folder, title, url, lines, parts, genders)
     (folder / "_дані.json").write_text(json.dumps(
-        {"title": title, "url": url, "language": language, "parts": parts, "segments": segments},
-        ensure_ascii=False, indent=1), encoding="utf-8")
+        {"title": title, "url": url, "language": language, "parts": parts, "genders": genders,
+         "seo": seo, "lines": lines, "segments": segments}, ensure_ascii=False, indent=1), encoding="utf-8")
+    if not opts.get("keep_work"):
+        shutil.rmtree(work, ignore_errors=True)
     if opts.get("delete_original") and not is_file:
         src.unlink(missing_ok=True)
     progress("Готово", 1)
     return folder
+
+
+LANG_NAMES = {"ru": "Russian", "uk": "Ukrainian", "en": "English", "de": "German", "fr": "French",
+              "es": "Spanish", "it": "Italian", "pt": "Portuguese"}
+
+
+def _release_whisper():
+    """Звільняє відеопам'ять після розпізнавання — далі працюють інші моделі."""
+    _model_cache.clear()
+    import gc
+    gc.collect()

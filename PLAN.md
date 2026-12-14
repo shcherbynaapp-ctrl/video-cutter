@@ -15,7 +15,15 @@ Windows 11, RTX 5070 Ti 16 ГБ (Blackwell, sm_120 → PyTorch лише cu128+).
 - Уроки: pip у gpu_env треба запускати з `-c constraints.txt` (torch/torchvision), інакше audio-separator тягне CPU-torch з PyPI. Embedded Python 3.12.10, `._pth` з `import site`. Перевіряти `torch.cuda.is_available()` після встановлення.
 - Статус збірки можна читати через api.github.com (працює через проксі сесії); gh CLI токен невалідний.
 
-## Фінальний конвеєр (робити)
+## Статус v1.1 (зроблено в сесії 15.12.2026, GPU-шляхи ще не перевірені користувачем)
+- `app/ai_worker.py` — працює в gpu_env: `speakers` (ECAPA + кластеризація), `rewrite` (Qwen3-14B bnb-4bit через transformers; CPU — Qwen3-1.7B), `tts` (Qwen3-TTS CustomVoice 1.7B, постійні голоси Ryan/Serena…), `clean_subs` (RapidOCR детекція + OpenCV inpaint, «легка» заміна VSR).
+- `app/ai.py` — доставляє модулі в gpu_env (qwen-tts і rapidocr з --no-deps, щоб не зламати onnxruntime-gpu; torchaudio з індексу PyTorch) і запускає воркер.
+- `app/dub.py` — репліки за мовцями, стать на кластер, підгонка (atempo ≤1.2, далі заморозка кадру), зведення, loudnorm −14, NVENC з відкатом на x264, назва-гачок 3 с.
+- `app/main.py` — CustomTkinter, темна тема, етапи, «Додатково», перевірка тексту, кнопка «промпт для Claude/Gemini», вимкнення ПК.
+- CI: `--selftest-ui` (скріншот-артефакт `ui-screenshot`), `--selftest-ai` (наскрізний тест на CPU з малими моделями, артефакт `ai-test`).
+- Не зроблено: VSR/STTN/ProPainter (зараз Telea-inpaint), порівняння CosyVoice/Fish на слух, llama.cpp. Українську Qwen3-TTS не підтримує (читає як російську).
+
+## Фінальний конвеєр (план)
 1. Завантаження (є).
 2. **Прибрати вшиті субтитри/ватермарки**: video-subtitle-remover (VSR, Apache-2.0), режим STTN за замовчуванням, ProPainter для складних сцен. В окремому середовищі (Paddle для детекції + torch cu128). Вмикати лише якщо текст знайдено.
 3. Розпізнавання (є, Whisper turbo; на GPU через cuBLAS/cuDNN wheels, що качаються з PyPI — перевірити, що реально працює на 5070 Ti).
