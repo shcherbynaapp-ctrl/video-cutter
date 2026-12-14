@@ -330,6 +330,8 @@ def selftest(out_path):
                                word_timestamps=True)
         list(segs)
         lines.append("whisper ok")
+        for pkg, url, size in core.cuda_wheel_urls():
+            lines.append(f"cuda wheel {pkg}: {url.rsplit('/', 1)[-1]} {size // 1_000_000} MB")
     except Exception:
         ok = False
         lines.append(traceback.format_exc())

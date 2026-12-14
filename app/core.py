@@ -243,7 +243,7 @@ def _get_model(name, device, log):
         mdir = data_dir() / "models"
         if not any(mdir.glob(f"*{name}*")):
             log("Перший запуск: завантажую модель розпізнавання (один раз, 0.5–1.6 ГБ)…")
-        compute = "float16" if device == "cuda" else "int8"
+        compute = "auto" if device == "cuda" else "int8"
         _model_cache[key] = WhisperModel(name, device=device, compute_type=compute,
                                          download_root=str(mdir),
                                          cpu_threads=os.cpu_count() or 4)
@@ -256,6 +256,91 @@ def _cuda_available():
         return ctranslate2.get_cuda_device_count() > 0
     except Exception:
         return False
+
+
+# Бібліотеки NVIDIA (cuBLAS + cuDNN) для розпізнавання на відеокарті.
+# В інсталятор не вшиті (~1 ГБ): завантажуються один раз з PyPI, лише якщо є відеокарта NVIDIA.
+CUDA_PACKAGES = ["nvidia-cublas-cu12", "nvidia-cudnn-cu12"]
+
+
+def cuda_dir() -> Path:
+    return data_dir() / "cuda"
+
+
+def cuda_wheel_urls():
+    """[(назва, url, розмір)] для Windows-wheel останніх версій."""
+    import urllib.request
+    out = []
+    for pkg in CUDA_PACKAGES:
+        with urllib.request.urlopen(f"https://pypi.org/pypi/{pkg}/json", timeout=30) as r:
+            j = json.load(r)
+        files = [u for u in j["urls"] if u["filename"].endswith("win_amd64.whl")]
+        if not files:  # остання версія без Windows-збірки → шукаємо в попередніх
+            for ver in sorted(j["releases"], key=_ver_key, reverse=True):
+                files = [u for u in j["releases"][ver] if u["filename"].endswith("win_amd64.whl")]
+                if files:
+                    break
+        if not files:
+            raise RuntimeError(f"Немає Windows-збірки {pkg}")
+        out.append((pkg, files[0]["url"], files[0]["size"]))
+    return out
+
+
+def _ver_key(v):
+    return [int(x) if x.isdigit() else 0 for x in re.split(r"[.\-]", v)]
+
+
+def _activate_cuda_dir():
+    d = str(cuda_dir())
+    if d not in os.environ.get("PATH", ""):
+        os.environ["PATH"] = d + os.pathsep + os.environ.get("PATH", "")
+    if IS_WIN and hasattr(os, "add_dll_directory"):
+        try:
+            os.add_dll_directory(d)
+        except OSError:
+            pass
+
+
+def ensure_cuda_libs(log, progress, job: Job) -> bool:
+    import urllib.request
+    import zipfile
+    d = cuda_dir()
+    marker = d / "ok.txt"
+    if marker.exists():
+        _activate_cuda_dir()
+        return True
+    d.mkdir(parents=True, exist_ok=True)
+    try:
+        wheels = cuda_wheel_urls()
+    except Exception as e:
+        log(f"Не вдалося отримати бібліотеки для відеокарти: {e}")
+        return False
+    total = sum(w[2] for w in wheels) or 1
+    log(f"Відеокарта NVIDIA: один раз завантажую бібліотеки (~{total // 1_000_000} МБ)…")
+    done, last_dec = 0, 0
+    for pkg, url, size in wheels:
+        tmp = d / (pkg + ".whl.part")
+        with urllib.request.urlopen(url, timeout=60) as r, open(tmp, "wb") as f:
+            while True:
+                job.check()
+                chunk = r.read(1 << 20)
+                if not chunk:
+                    break
+                f.write(chunk)
+                done += len(chunk)
+                progress(done / total)
+                dec = int(done * 10 / total)
+                if dec > last_dec:
+                    last_dec = dec
+                    log(f"  бібліотеки відеокарти: {dec * 10}%")
+        with zipfile.ZipFile(tmp) as z:
+            for name in z.namelist():
+                if name.lower().endswith(".dll") and "/bin/" in name.replace("\\", "/"):
+                    (d / Path(name).name).write_bytes(z.read(name))
+        tmp.unlink(missing_ok=True)
+    marker.write_text("ok", encoding="utf-8")
+    _activate_cuda_dir()
+    return True
 
 
 def load_audio(path, start, end, job: Job):
@@ -281,7 +366,15 @@ def transcribe(path, start, end, model_label, lang_label, log, progress, job: Jo
         return []
     name = MODELS.get(model_label, "large-v3-turbo")
     lang = LANGS.get(lang_label)
-    devices = ["cuda", "cpu"] if _cuda_available() else ["cpu"]
+    devices = ["cpu"]
+    if _cuda_available():
+        try:
+            if ensure_cuda_libs(log, progress, job):
+                devices = ["cuda", "cpu"]
+        except Cancelled:
+            raise
+        except Exception as e:
+            log(f"Бібліотеки для відеокарти не завантажились ({e}), працюю на процесорі.")
     last_err = None
     for device in devices:
         try:
