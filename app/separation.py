@@ -21,7 +21,7 @@ SEP_MODELS = {
     "Якісно (Roformer)": "model_bs_roformer_ep_317_sdr_12.9755.ckpt",
     "Швидко (MDX-Net)": "UVR-MDX-NET-Inst_HQ_3.onnx",
 }
-ENV_VERSION = "1"  # змінити, щоб примусово перевстановити середовище
+ENV_VERSION = "2"  # змінити, щоб примусово перевстановити середовище
 
 RUNNER = r'''
 import json, os, sys, shutil, glob
@@ -141,14 +141,21 @@ def setup(log, progress, job: core.Job, variant=None):
     progress(0.1)
 
     log("  Встановлюю PyTorch…")
-    _run_logged([py, "-m", "pip", "install", "--no-warn-script-location", "torch",
+    _run_logged([py, "-m", "pip", "install", "--no-warn-script-location", "torch", "torchvision",
                  "--index-url", TORCH_INDEX[variant]], log, job, cwd=str(d))
+    # фіксуємо версії, щоб audio-separator не замінив CUDA-версію torch на звичайну з PyPI
+    ver = subprocess.run([py, "-c", "import torch, torchvision; print(torch.__version__); print(torchvision.__version__)"],
+                         capture_output=True, cwd=str(d), creationflags=core.NO_WINDOW).stdout.decode().split()
+    torch_ver = ver[0] if ver else ""
+    cons = d / "constraints.txt"
+    cons.write_text(f"torch=={ver[0]}\ntorchvision=={ver[1]}\n" if len(ver) >= 2 else "", encoding="utf-8")
+    log(f"  PyTorch {torch_ver}")
     progress(0.7)
     log("  Встановлюю audio-separator…")
     extra = "gpu" if variant == "cuda" else "cpu"
     try:
         _run_logged([py, "-m", "pip", "install", "--no-warn-script-location", "--prefer-binary",
-                     f"audio-separator[{extra}]"], log, job, cwd=str(d))
+                     "-c", str(cons), f"audio-separator[{extra}]"], log, job, cwd=str(d))
     except RuntimeError as e:
         # запасний шлях: без пакетів, що потребують компіляції (diffq потрібен лише для Demucs)
         log("  Повторюю встановлення без необов'язкових пакетів…")
@@ -158,12 +165,18 @@ def setup(log, progress, job: core.Job, variant=None):
                 "onnx2torch", "einops", "julius", "ml_collections", "resampy", "beartype",
                 "rotary-embedding-torch", "soundfile", "pyyaml", "packaging",
                 "onnxruntime-gpu" if variant == "cuda" else "onnxruntime"]
-        _run_logged([py, "-m", "pip", "install", "--no-warn-script-location", "--prefer-binary"] + deps,
-                    log, job, cwd=str(d))
+        _run_logged([py, "-m", "pip", "install", "--no-warn-script-location", "--prefer-binary",
+                     "-c", str(cons)] + deps, log, job, cwd=str(d))
     # дотягуємо модулі, яких бракує після встановлення (напр. audioread у нових librosa)
-    _run_logged([py, "-m", "pip", "install", "--no-warn-script-location", "--prefer-binary", "audioread"],
+    _run_logged([py, "-m", "pip", "install", "--no-warn-script-location", "--prefer-binary",
+                 "-c", str(cons), "audioread"],
                 log, job, cwd=str(d))
     _fix_missing_modules(py, log, job, d)
+    after = subprocess.run([py, "-c", "import torch; print(torch.__version__, torch.cuda.is_available())"],
+                           capture_output=True, cwd=str(d), creationflags=core.NO_WINDOW).stdout.decode().strip()
+    log(f"  Перевірка: torch {after}")
+    if torch_ver and not after.startswith(torch_ver):
+        raise RuntimeError(f"torch замінено ({torch_ver} → {after})")
     (d / "runner.py").write_text(RUNNER, encoding="utf-8")
     (d / "ready.txt").write_text(f"{ENV_VERSION} {variant}", encoding="utf-8")
     progress(1.0)
@@ -190,8 +203,8 @@ def _fix_missing_modules(py, log, job, d):
         mod = m.group(1).split(".")[0]
         pkg = PIP_NAMES.get(mod, mod.replace("_", "-"))
         log(f"  Доставляю модуль {pkg}…")
-        _run_logged([py, "-m", "pip", "install", "--no-warn-script-location", "--prefer-binary", pkg],
-                    log, job, cwd=str(d))
+        _run_logged([py, "-m", "pip", "install", "--no-warn-script-location", "--prefer-binary",
+                     "-c", str(d / "constraints.txt"), pkg], log, job, cwd=str(d))
     raise RuntimeError("Не вдалося підготувати audio-separator")
 
 
