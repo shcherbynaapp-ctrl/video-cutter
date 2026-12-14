@@ -1,0 +1,91 @@
+name: Build Windows installer
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    - cron: "17 3 * * 1"   # щопонеділка: свіжий yt-dlp
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python packages
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Version
+        id: ver
+        shell: pwsh
+        run: |
+          $v = "1.0.${{ github.run_number }}"
+          "version=$v" >> $env:GITHUB_OUTPUT
+          Set-Content -Path app\version.txt -Value $v -NoNewline
+
+      - name: Download ffmpeg and deno
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path bin, tmp | Out-Null
+          Invoke-WebRequest -Uri "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip" -OutFile tmp\ffmpeg.zip
+          Expand-Archive tmp\ffmpeg.zip -DestinationPath tmp\ffmpeg
+          Get-ChildItem tmp\ffmpeg -Recurse -Include ffmpeg.exe, ffprobe.exe | Copy-Item -Destination bin
+          Invoke-WebRequest -Uri "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip" -OutFile tmp\deno.zip
+          Expand-Archive tmp\deno.zip -DestinationPath bin
+          Get-ChildItem bin
+
+      - name: PyInstaller
+        shell: pwsh
+        run: |
+          pyinstaller --noconfirm --clean --windowed --name VideoCutter `
+            --icon app\icon.ico --paths app `
+            --collect-all faster_whisper --collect-all ctranslate2 --collect-all av `
+            --collect-all onnxruntime --collect-all tokenizers `
+            --collect-all yt_dlp_ejs --collect-submodules yt_dlp `
+            app\main.py
+          Copy-Item -Recurse bin dist\VideoCutter\bin
+          Copy-Item app\icon.ico, app\version.txt dist\VideoCutter\
+
+      - name: Self-test
+        shell: pwsh
+        run: |
+          $out = "$env:RUNNER_TEMP\selftest.txt"
+          $p = Start-Process -FilePath dist\VideoCutter\VideoCutter.exe -ArgumentList "--selftest", $out -Wait -PassThru
+          Get-Content $out
+          if (-not (Select-String -Path $out -Pattern "SELFTEST OK" -Quiet)) { exit 1 }
+
+      - name: Build installer
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress | Out-Null }
+          & $iscc "/DMyVersion=${{ steps.ver.outputs.version }}" installer.iss
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Get-ChildItem output
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VideoCutter-Setup-${{ steps.ver.outputs.version }}
+          path: output\VideoCutter-Setup.exe
+          retention-days: 14
+
+      - name: Publish release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $v = "${{ steps.ver.outputs.version }}"
+          gh release create "v$v" output\VideoCutter-Setup.exe --title "Video Cutter $v" --notes "Завантажте VideoCutter-Setup.exe і запустіть." --latest
