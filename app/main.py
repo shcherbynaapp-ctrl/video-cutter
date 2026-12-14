@@ -24,6 +24,7 @@ DEFAULTS = {
     "mode": "len", "minutes": 3.0, "count": 5, "trim_start": 0, "trim_end": 0,
     "vertical": False, "label": False, "covers": True, "transcribe": True,
     "delete_original": False, "hashtags": "#історія #fyp #рекомендації",
+    "separate": True, "sep_model": "Якісно (Roformer)", "script": True,
 }
 
 
@@ -150,6 +151,21 @@ class App:
         ttk.Label(t, text="Хештеги:").grid(row=1, column=0, sticky="w", pady=(6, 0))
         ttk.Entry(t, textvariable=self.v_tags).grid(row=1, column=1, sticky="ew", padx=4, pady=(6, 0))
 
+        # озвучка
+        o = ttk.LabelFrame(f, text="Для переозвучки", padding=8)
+        o.grid(row=r, column=0, sticky="ew", pady=(8, 0)); r += 1
+        import separation
+        self.v_sep = tk.BooleanVar(value=self.s["separate"])
+        self.v_sep_model = tk.StringVar(value=self.s["sep_model"] if self.s["sep_model"] in separation.SEP_MODELS
+                                        else list(separation.SEP_MODELS)[0])
+        self.v_script = tk.BooleanVar(value=self.s["script"])
+        ttk.Checkbutton(o, text="Прибрати голос (окремо музика і голос):", variable=self.v_sep).grid(
+            row=0, column=0, sticky="w")
+        ttk.Combobox(o, textvariable=self.v_sep_model, values=list(separation.SEP_MODELS), state="readonly",
+                     width=20).grid(row=0, column=1, sticky="w", padx=4)
+        ttk.Checkbutton(o, text="Скрипт для Google AI Studio (Чоловік / Жінка)", variable=self.v_script).grid(
+            row=1, column=0, columnspan=2, sticky="w", pady=(6, 0))
+
         # кнопки
         b = ttk.Frame(f); b.grid(row=r, column=0, sticky="ew", pady=(10, 0)); r += 1
         self.btn_start = ttk.Button(b, text="▶  Старт", command=self._start)
@@ -202,6 +218,7 @@ class App:
             "label": self.v_label.get(), "covers": self.v_covers.get(),
             "transcribe": self.v_transcribe.get(), "delete_original": self.v_delete.get(),
             "hashtags": self.v_tags.get(),
+            "separate": self.v_sep.get(), "sep_model": self.v_sep_model.get(), "script": self.v_script.get(),
         }
         self.s = s
         save_settings(s)
@@ -339,9 +356,40 @@ def selftest(out_path):
     Path(out_path).write_text("\n".join(lines), encoding="utf-8")
 
 
+def selftest_sep(out_path):
+    """CI: розгортає CPU-середовище UVR і розділяє коротку пробу."""
+    lines, ok = [], True
+    try:
+        core.setup_env()
+        import separation
+        tmp = core.data_dir() / "sep_test"
+        tmp.mkdir(exist_ok=True)
+        wav = tmp / "in.wav"
+        subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "sine=f=220:d=6", "-f", "lavfi",
+                        "-i", "anoisesrc=d=6:a=0.05", "-filter_complex", "amix=2", "-ac", "2", "-ar", "44100",
+                        str(wav)], check=True, creationflags=core.NO_WINDOW)
+        job = core.Job()
+        separation.setup(lines.append, lambda f: None, job, variant="cpu")
+        items = [{"input": wav, "vocals": tmp / "v.wav", "instrumental": tmp / "i.wav"}]
+        separation.separate(items, "Швидко (MDX-Net)", lines.append, lambda f: None, job)
+        for p in ("v.wav", "i.wav"):
+            sz = (tmp / p).stat().st_size
+            lines.append(f"{p}: {sz} bytes")
+            if sz < 10000:
+                ok = False
+    except Exception:
+        ok = False
+        lines.append(traceback.format_exc())
+    lines.append("SEPTEST " + ("OK" if ok else "FAIL"))
+    Path(out_path).write_text("\n".join(lines), encoding="utf-8")
+
+
 def main():
     if len(sys.argv) > 2 and sys.argv[1] == "--selftest":
         selftest(sys.argv[2])
+        return
+    if len(sys.argv) > 2 and sys.argv[1] == "--selftest-sep":
+        selftest_sep(sys.argv[2])
         return
     core.setup_env()
     root = tk.Tk()

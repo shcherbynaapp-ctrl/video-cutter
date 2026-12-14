@@ -67,6 +67,15 @@ jobs:
           Get-Content $out
           if (-not (Select-String -Path $out -Pattern "SELFTEST OK" -Quiet)) { exit 1 }
 
+      - name: Self-test voice removal (CPU)
+        shell: pwsh
+        timeout-minutes: 25
+        run: |
+          $out = "$env:RUNNER_TEMP\septest.txt"
+          $p = Start-Process -FilePath dist\VideoCutter\VideoCutter.exe -ArgumentList "--selftest-sep", $out -Wait -PassThru
+          Get-Content $out
+          if (-not (Select-String -Path $out -Pattern "SEPTEST OK" -Quiet)) { exit 1 }
+
       - name: Build installer
         shell: pwsh
         run: |

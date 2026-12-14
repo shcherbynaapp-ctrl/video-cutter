@@ -359,11 +359,15 @@ def load_audio(path, start, end, job: Job):
     return np.frombuffer(data, dtype=np.float32).copy()
 
 
+def lang_hint(lang_label):
+    return LANGS.get(lang_label) or "ru"
+
+
 def transcribe(path, start, end, model_label, lang_label, log, progress, job: Job) -> list:
     """Повертає список сегментів {start,end,text,words:[{start,end,word}]} в абсолютному часі."""
     audio = load_audio(path, start, end, job)
     if audio.size < 16000:
-        return []
+        return [], lang_hint(lang_label)
     name = MODELS.get(model_label, "large-v3-turbo")
     lang = LANGS.get(lang_label)
     devices = ["cpu"]
@@ -395,7 +399,7 @@ def transcribe(path, start, end, model_label, lang_label, log, progress, job: Jo
                 progress(min(1.0, s.end / dur))
             if lang is None:
                 log(f"Мова: {info.language}")
-            return out
+            return out, (lang or info.language)
         except Cancelled:
             raise
         except Exception as e:  # напр. немає CUDA-бібліотек → пробуємо процесор
@@ -525,39 +529,40 @@ def segments_in(segments, s, e):
     return [x for x in segments if x["start"] >= s - 0.5 and (x["start"] + x["end"]) / 2 < e]
 
 
-def write_texts(folder: Path, title, segments, parts, hashtags, url):
+def write_full_text(folder: Path, title, url, segments, parts):
     n = len(parts)
-    # повний текст
     lines = [title, url or "", ""]
     for k, (s, e) in enumerate(parts, 1):
         lines.append(f"===== Частина {k}/{n}  ({fmt_ts(s)} – {fmt_ts(e)}) =====")
         for x in segments_in(segments, s, e):
-            lines.append(f"[{fmt_ts(x['start'])}] {x['text']}")
+            who = {1: "Ч", 2: "Ж"}.get(x.get("speaker"), "")
+            lines.append(f"[{fmt_ts(x['start'])}]{' ' + who + ':' if who else ''} {x['text']}")
         lines.append("")
     (folder / "Повний текст.txt").write_text("\n".join(lines), encoding="utf-8")
-    # тексти частин
-    for k, (s, e) in enumerate(parts, 1):
-        segs = segments_in(segments, s, e)
-        body = [f"{title} — Частина {k}/{n}",
-                f"В оригіналі: {fmt_ts(s)} – {fmt_ts(e)} (тривалість {fmt_ts(e - s, False)})", ""]
-        body += [f"[{fmt_ts(x['start'] - s, False)}] {x['text']}" for x in segs]
-        body += ["", "----- Лише текст -----", " ".join(x["text"] for x in segs)]
-        (folder / f"Частина {k:02d}.txt").write_text("\n".join(body), encoding="utf-8")
-    # описи
-    desc = []
-    for k in range(1, n + 1):
-        desc += [f"--- Частина {k} ---", f"{title} | Частина {k}/{n}", hashtags.strip(), ""]
-    (folder / "Описи для TikTok.txt").write_text("\n".join(desc), encoding="utf-8")
-    # дані для етапу 2
-    (folder / "_дані.json").write_text(json.dumps(
-        {"title": title, "url": url, "parts": parts, "segments": segments},
-        ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+def write_part_texts(pdir: Path, title, k, n, s, e, segs, hashtags):
+    body = [f"{title} — Частина {k}/{n}",
+            f"В оригіналі: {fmt_ts(s)} – {fmt_ts(e)} (тривалість {fmt_ts(e - s, False)})", ""]
+    for x in segs:
+        who = {1: "Ч", 2: "Ж"}.get(x.get("speaker"), "")
+        body.append(f"[{fmt_ts(x['start'] - s, False)}]{' ' + who + ':' if who else ''} {x['text']}")
+    body += ["", "----- Лише текст -----", " ".join(x["text"] for x in segs)]
+    (pdir / "Текст.txt").write_text("\n".join(body), encoding="utf-8")
+    (pdir / "Опис для TikTok.txt").write_text(
+        f"{title} | Частина {k}/{n}\n{hashtags.strip()}\n", encoding="utf-8")
+
+
+def extract_audio(src, s, e, out: Path, job: Job, sr=44100, ch=2):
+    job.run(["ffmpeg", "-nostdin", "-y", "-v", "error", "-ss", f"{s:.3f}", "-i", str(src), "-t", f"{e - s:.3f}",
+             "-vn", "-ac", str(ch), "-ar", str(sr), "-c:a", "pcm_s16le", str(out)])
 
 
 # ---------------------------------------------------------------- головний конвеєр
 
 def process_item(item, opts, log, progress, job: Job) -> Path:
     """item: URL або шлях до файлу. progress(stage_text, fraction)."""
+    import voice_script
     is_file = Path(item).is_file()
     root = output_root()
     if is_file:
@@ -579,11 +584,11 @@ def process_item(item, opts, log, progress, job: Job) -> Path:
     start = min(max(0.0, opts.get("trim_start", 0)), sinfo["duration"] - 1)
     end = max(start + 1, sinfo["duration"] - max(0.0, opts.get("trim_end", 0)))
 
-    segments = []
+    segments, language = [], lang_hint(opts.get("lang"))
     if opts.get("transcribe", True) and sinfo["audio"]:
         progress("Розпізнавання тексту", 0)
-        segments = transcribe(src, start, end, opts["model"], opts["lang"], log,
-                              lambda f: progress("Розпізнавання тексту", f), job)
+        segments, language = transcribe(src, start, end, opts["model"], opts["lang"], log,
+                                        lambda f: progress("Розпізнавання тексту", f), job)
         log(f"Розпізнано фраз: {len(segments)}")
 
     parts = plan_parts(segments, start, end, opts["mode"], opts["value"])
@@ -594,18 +599,62 @@ def process_item(item, opts, log, progress, job: Job) -> Path:
     if font:
         shutil.copyfile(font, folder / "_font.ttf")
     enc_opts = {"vertical": opts.get("vertical"), "label": bool(font), "font": font, "workdir": folder}
+    pdirs = []
     for k, (s, e) in enumerate(parts, 1):
         job.check()
-        out = folder / f"Частина {k:02d}.mp4"
+        pdir = folder / f"Частина {k:02d}"
+        pdir.mkdir(exist_ok=True)
+        pdirs.append(pdir)
+        out = pdir / f"Частина {k:02d}.mp4"
         log(f"Частина {k}/{n}: {fmt_ts(s)} – {fmt_ts(e)}")
         encode_part(src, s, e, out, k, n, sinfo, enc_opts, job,
                     lambda f, k=k: progress(f"Нарізка {k}/{n}", f))
         if opts.get("covers"):
-            make_cover(out, folder / f"Частина {k:02d}.jpg", job)
-
-    write_texts(folder, title, segments, parts, opts.get("hashtags", ""), url)
+            make_cover(out, pdir / "Обкладинка.jpg", job)
     for tmp in ("_font.ttf", "_label.txt"):
         (folder / tmp).unlink(missing_ok=True)
+
+    # прибрати голос
+    separated = False
+    if opts.get("separate") and sinfo["audio"]:
+        import separation
+        items = []
+        for pdir, (s, e) in zip(pdirs, parts):
+            wav = pdir / "_audio.wav"
+            extract_audio(src, s, e, wav, job)
+            items.append({"input": wav, "vocals": pdir / "Голос оригіналу.wav",
+                          "instrumental": pdir / "Музика без голосу.wav"})
+        try:
+            separation.separate(items, opts.get("sep_model"), log,
+                                lambda f: progress("Прибираю голос", f), job)
+            separated = True
+        except Cancelled:
+            raise
+        except Exception as e:
+            log(f"Не вдалося прибрати голос: {str(e)[-500:]}")
+        finally:
+            for it in items:
+                Path(it["input"]).unlink(missing_ok=True)
+
+    # Ч/Ж і тексти
+    for k, (pdir, (s, e)) in enumerate(zip(pdirs, parts), 1):
+        job.check()
+        segs = segments_in(segments, s, e)
+        if segs and opts.get("script", True):
+            progress("Скрипт для озвучки", k / n)
+            vocals = pdir / "Голос оригіналу.wav"
+            if separated and vocals.exists():
+                audio = load_audio(vocals, 0, e - s, job)
+            else:
+                audio = load_audio(src, s, e, job)
+            voice_script.assign_speakers(segs, audio, s)
+            voice_script.write_script(pdir / "Скрипт для озвучки.txt", title, k, n, segs, s, language)
+        write_part_texts(pdir, title, k, n, s, e, segs, opts.get("hashtags", ""))
+
+    write_full_text(folder, title, url, segments, parts)
+    (folder / "_дані.json").write_text(json.dumps(
+        {"title": title, "url": url, "language": language, "parts": parts, "segments": segments},
+        ensure_ascii=False, indent=1), encoding="utf-8")
     if opts.get("delete_original") and not is_file:
         src.unlink(missing_ok=True)
     progress("Готово", 1)
