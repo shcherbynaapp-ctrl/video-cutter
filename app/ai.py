@@ -58,7 +58,7 @@ def ensure(log, progress, job: core.Job):
     progress(0.7)
     # qwen-tts без gradio/onnxruntime (onnxruntime-gpu вже є від UVR — не перезаписувати)
     run(["--no-deps", "qwen-tts", "rapidocr-onnxruntime"])
-    deps = ["transformers==4.57.3", "accelerate==1.12.0", "librosa", "soundfile", "sox", "einops",
+    deps = ["transformers==4.57.3", "tokenizers>=0.22.0,<=0.23.0", "accelerate==1.12.0", "librosa", "soundfile", "sox", "einops",
             "speechbrain", "scikit-learn", "huggingface_hub", "sentencepiece", "safetensors",
             "pyclipper", "shapely", "opencv-python-headless", "pillow", "pyyaml", "six"]
     if variant == "cuda":
