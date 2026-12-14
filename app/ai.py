@@ -24,6 +24,14 @@ def worker_path() -> Path:
     raise RuntimeError("ai_worker.py не знайдено")
 
 
+def local_worker() -> Path:
+    """Копія воркера в gpu_env: запуск з папки програми підхопив би її бібліотеки (tokenizers, numpy…)."""
+    import shutil
+    dst = separation.env_dir() / "ai_worker.py"
+    shutil.copyfile(worker_path(), dst)
+    return dst
+
+
 def _variant():
     try:
         return (separation.env_dir() / "ready.txt").read_text(encoding="utf-8").split()[1]
@@ -65,12 +73,13 @@ def ensure(log, progress, job: core.Job):
         deps.append("bitsandbytes")
     run(deps)
     progress(0.9)
-    chk = subprocess.run([py, "-c", "import sys; sys.path.insert(0, r'" + str(worker_path().parent) + "'); "
-                                    "import torch, torchaudio, sklearn, transformers, qwen_tts, cv2, rapidocr_onnxruntime; "
+    local_worker()
+    chk = subprocess.run([py, "-c", "import torch, torchaudio, sklearn, transformers, qwen_tts, cv2, rapidocr_onnxruntime; "
                                     "import ai_worker; ai_worker.patch_speechbrain(); "
                                     "from speechbrain.inference.speaker import EncoderClassifier; "
                                     "print(torch.__version__, torch.cuda.is_available())"],
-                         capture_output=True, cwd=str(d), creationflags=core.NO_WINDOW)
+                         capture_output=True, cwd=str(d), creationflags=core.NO_WINDOW,
+                         env=dict(os.environ, PYTHONNOUSERSITE="1"))
     if chk.returncode != 0:
         raise RuntimeError("Модулі ШІ: " + chk.stderr.decode("utf-8", "ignore")[-800:])
     log("  Перевірка: torch " + chk.stdout.decode().strip())
@@ -90,7 +99,7 @@ def run(cmd, payload: dict, log, progress, job: core.Job) -> dict:
                 "HF_HUB_DISABLE_SYMLINKS_WARNING": "1", "TOKENIZERS_PARALLELISM": "false",
                 "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"})
     job.check()
-    job.proc = subprocess.Popen([str(separation.python_exe()), str(worker_path()), cmd, str(jf)], cwd=str(d),
+    job.proc = subprocess.Popen([str(separation.python_exe()), str(local_worker()), cmd, str(jf)], cwd=str(d),
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                                 creationflags=core.NO_WINDOW, env=env)
     tail = []
