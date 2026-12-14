@@ -160,10 +160,39 @@ def setup(log, progress, job: core.Job, variant=None):
                 "onnxruntime-gpu" if variant == "cuda" else "onnxruntime"]
         _run_logged([py, "-m", "pip", "install", "--no-warn-script-location", "--prefer-binary"] + deps,
                     log, job, cwd=str(d))
+    # дотягуємо модулі, яких бракує після встановлення (напр. audioread у нових librosa)
+    _run_logged([py, "-m", "pip", "install", "--no-warn-script-location", "--prefer-binary", "audioread"],
+                log, job, cwd=str(d))
+    _fix_missing_modules(py, log, job, d)
     (d / "runner.py").write_text(RUNNER, encoding="utf-8")
     (d / "ready.txt").write_text(f"{ENV_VERSION} {variant}", encoding="utf-8")
     progress(1.0)
     log("  Рушій UVR встановлено.")
+
+
+PIP_NAMES = {"yaml": "pyyaml", "sklearn": "scikit-learn", "ml_collections": "ml_collections",
+             "soundfile": "soundfile", "samplerate": "samplerate"}
+
+
+def _fix_missing_modules(py, log, job, d):
+    """Імпортує audio_separator; якщо бракує модуля — доставляє його (до 6 спроб)."""
+    import re
+    check = ("import audio_separator.separator, audio_separator.separator.architectures.mdx_separator, "
+             "audio_separator.separator.architectures.mdxc_separator")
+    for _ in range(6):
+        r = subprocess.run([py, "-c", check], capture_output=True, cwd=str(d), creationflags=core.NO_WINDOW)
+        err = r.stderr.decode("utf-8", "ignore")
+        if r.returncode == 0:
+            return
+        m = re.search(r"No module named '([\w\.]+)'", err)
+        if not m:
+            raise RuntimeError(err[-800:])
+        mod = m.group(1).split(".")[0]
+        pkg = PIP_NAMES.get(mod, mod.replace("_", "-"))
+        log(f"  Доставляю модуль {pkg}…")
+        _run_logged([py, "-m", "pip", "install", "--no-warn-script-location", "--prefer-binary", pkg],
+                    log, job, cwd=str(d))
+    raise RuntimeError("Не вдалося підготувати audio-separator")
 
 
 def separate(items, model_label, log, progress, job: core.Job):
