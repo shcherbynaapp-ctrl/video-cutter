@@ -74,7 +74,8 @@ def ensure(log, progress, job: core.Job):
     run(deps)
     progress(0.9)
     local_worker()
-    chk = subprocess.run([py, "-c", "import torch, torchaudio, sklearn, transformers, qwen_tts, cv2, rapidocr_onnxruntime; "
+    chk = subprocess.run([py, "-c", "import sys; sys.path.append(r'" + str(d) + "'); "
+                                    "import torch, torchaudio, sklearn, transformers, qwen_tts, cv2, rapidocr_onnxruntime; "
                                     "import ai_worker; ai_worker.patch_speechbrain(); "
                                     "from speechbrain.inference.speaker import EncoderClassifier; "
                                     "print(torch.__version__, torch.cuda.is_available())"],
