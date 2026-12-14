@@ -22,6 +22,30 @@ def prog(i, n):
     print(f"PROGRESS {i} {max(1, n)}", flush=True)
 
 
+def patch_speechbrain():
+    """speechbrain LazyModule + inspect у вбудованому Python Windows → нескінченна рекурсія.
+    Їхня перевірка шукає '/inspect.py', а там шлях з '\\' або в zip. Перевіряємо за basename."""
+    import speechbrain.utils.importutils as iu
+
+    def wrap(cls):
+        orig = cls.__dict__["ensure_module"]
+
+        def ensure_module(self, stacklevel, _orig=orig):
+            f = sys._getframe(1)
+            for _ in range(8):
+                if f is None:
+                    break
+                if os.path.basename(f.f_code.co_filename) == "inspect.py":
+                    raise AttributeError("lazy module")
+                f = f.f_back
+            return _orig(self, stacklevel + 1)
+        cls.ensure_module = ensure_module
+
+    for v in list(vars(iu).values()):
+        if isinstance(v, type) and issubclass(v, iu.LazyModule) and "ensure_module" in v.__dict__:
+            wrap(v)
+
+
 def device():
     import torch
     return "cuda" if torch.cuda.is_available() else "cpu"
@@ -61,6 +85,7 @@ def cmd_speakers(job):
     import torchaudio
     if not hasattr(torchaudio, "list_audio_backends"):  # новий torchaudio без цієї функції
         torchaudio.list_audio_backends = lambda: ["soundfile"]
+    patch_speechbrain()
     from speechbrain.inference.speaker import EncoderClassifier
     kw = {}
     try:

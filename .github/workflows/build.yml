@@ -112,6 +112,22 @@ jobs:
           path: ${{ runner.temp }}/ai
           retention-days: 14
 
+      - name: Publish test results to ci-artifacts branch
+        if: always()
+        shell: pwsh
+        run: |
+          $d = "$env:RUNNER_TEMP\ciart"
+          New-Item -ItemType Directory -Force -Path $d | Out-Null
+          Copy-Item "$env:RUNNER_TEMP\ui.png" $d -ErrorAction SilentlyContinue
+          Copy-Item "$env:RUNNER_TEMP\ai\*" $d -ErrorAction SilentlyContinue
+          Get-Content "$env:LOCALAPPDATA\VideoCutter\log.txt" -Tail 200 -ErrorAction SilentlyContinue | Set-Content "$d\log_tail.txt"
+          Set-Location $d
+          git init -q
+          git checkout -q -b ci-artifacts
+          git add -A
+          git -c user.name=ci -c user.email=ci@users.noreply.github.com commit -qm "run ${{ github.run_number }}"
+          git push -q -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" ci-artifacts
+
       - name: Build installer
         shell: pwsh
         run: |

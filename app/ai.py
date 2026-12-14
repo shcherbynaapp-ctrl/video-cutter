@@ -65,8 +65,11 @@ def ensure(log, progress, job: core.Job):
         deps.append("bitsandbytes")
     run(deps)
     progress(0.9)
-    chk = subprocess.run([py, "-c", "import torch, torchaudio, speechbrain, sklearn, transformers, qwen_tts, cv2, "
-                                    "rapidocr_onnxruntime; print(torch.__version__, torch.cuda.is_available())"],
+    chk = subprocess.run([py, "-c", "import sys; sys.path.insert(0, r'" + str(worker_path().parent) + "'); "
+                                    "import torch, torchaudio, sklearn, transformers, qwen_tts, cv2, rapidocr_onnxruntime; "
+                                    "import ai_worker; ai_worker.patch_speechbrain(); "
+                                    "from speechbrain.inference.speaker import EncoderClassifier; "
+                                    "print(torch.__version__, torch.cuda.is_available())"],
                          capture_output=True, cwd=str(d), creationflags=core.NO_WINDOW)
     if chk.returncode != 0:
         raise RuntimeError("Модулі ШІ: " + chk.stderr.decode("utf-8", "ignore")[-800:])
