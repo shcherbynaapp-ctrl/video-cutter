@@ -6,3 +6,4 @@ bin/
 tmp/
 *.spec
 app/version.txt
+.venv/
