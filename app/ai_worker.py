@@ -224,6 +224,11 @@ Rules:
   to another listed speaker (e.g. a man is addressed as "sister"). Use only listed speakers.
 - No stage directions, no speaker names inside the text, no emojis. Write numbers as words."""
 
+GENDER_SYS = """You get dialogue lines in {lang} grouped by voice number, plus a guess from voice pitch.
+Decide for each voice whether the character is male or female, using grammar (gendered verb and adjective
+forms about oneself), how others address them, and the pitch guess only as a weak hint.
+Output ONLY JSON like {{"1": "male", "2": "female"}} with every voice number."""
+
 SEO_SYS = """You write TikTok metadata in {lang} for parts of a drama series.
 Output ONLY JSON: {{"title": "...", "description": "...", "hashtags": ["#...", "#..."]}}
 - title: a short intriguing hook (max 60 characters), no hashtags, no quotes, no clickbait lies.
@@ -236,6 +241,23 @@ def cmd_rewrite(job):
     lines = job["lines"]           # [{id, speaker, text}]
     speakers = job["speakers"]     # {"1": "male", ...}
     tok, model = load_llm(job)
+    # стать мовців за змістом (дієслова, звертання) — надійніше за висоту голосу
+    if len(lines) >= 4:
+        sample = {}
+        for l in lines:
+            if len(sample.setdefault(str(l["speaker"]), [])) < 25:
+                sample[str(l["speaker"])].append(l["text"])
+        try:
+            j = parse_json(chat(tok, model, GENDER_SYS.format(lang=lang),
+                                json.dumps({"voice_pitch_guess": speakers, "lines_by_speaker": sample},
+                                           ensure_ascii=False), 200))
+            for k, v in j.items():
+                if str(k) in speakers and str(v).lower() in ("male", "female"):
+                    if speakers[str(k)] != str(v).lower():
+                        log(f"  голос {k}: за змістом — {v}")
+                    speakers[str(k)] = str(v).lower()
+        except Exception as e:
+            log(f"  стать за змістом не визначено ({e})")
     spk_desc = ", ".join(f"{k} = {v}" for k, v in speakers.items())
     sys_rw = REWRITE_SYS.format(lang=lang)
     out = {}
@@ -299,7 +321,7 @@ def cmd_rewrite(job):
         seo.append(item)
         done += 1
         prog(done, total)
-    save(job, {"lines": {str(k): v for k, v in out.items()}, "seo": seo})
+    save(job, {"lines": {str(k): v for k, v in out.items()}, "seo": seo, "genders": speakers})
 
 
 # ================================================================ озвучка

@@ -95,9 +95,30 @@ def build_lines(segments, labels=None):
     return [ln for ln in lines if ln["text"]]
 
 
+_RU_STOP = {"пол", "стол", "дел", "мел", "зал", "мол", "тыл", "вол", "кол", "сал"}
+
+
+def text_gender_votes(lines):
+    """Рід за мовою: «я искал/шукав» → чоловік, «я ждала/чекала» → жінка. {мовець: +чол / −жін}."""
+    votes = {}
+    pat = re.compile(r"\bя\s+(?:(?:так|уже|вже|же|ведь|не|ни|все|всё|тоже|теж|сама?|только|тільки|просто|"
+                     r"давно|долго|довго|сегодня|сьогодні|вчера|вчора|ещё|ще|тебя|тебе|тобі|его|її|её|его)\s+){0,3}"
+                     r"([а-яёіїєґ]{2,}?)(лась|лася|ла|лся|вся|л|в)\b", re.I)
+    for ln in lines:
+        for m in pat.finditer(ln["text"]):
+            stem, end = m.group(1).lower(), m.group(2).lower()
+            if (stem + end) in _RU_STOP:
+                continue
+            if end in ("в", "вся") and not re.search(r"[аяиуі]$", stem):
+                continue  # укр. «шукав», «чекав»: перед «в» голосна
+            v = -1 if end in ("ла", "лась", "лася") else 1
+            votes[ln["speaker"]] = votes.get(ln["speaker"], 0) + v
+    return votes
+
+
 def speaker_genders(lines, audio16k, offset):
     """{номер: 'male'|'female'} за медіаною висоти тону всіх реплік мовця."""
-    out = {}
+    out, unsure = {}, set()
     for sp in sorted({ln["speaker"] for ln in lines}):
         mine = sorted([ln for ln in lines if ln["speaker"] == sp], key=lambda x: x["start"] - x["end"])[:60]
         chunks, tot = [], 0.0
@@ -110,12 +131,19 @@ def speaker_genders(lines, audio16k, offset):
             if tot > 90:
                 break
         g = "male"
+        sure = False
         if chunks:
             _, f0 = voice_script.f0_track(np.concatenate(chunks))
             v = f0[f0 > 0]
-            if v.size > 20 and float(np.median(v)) > FEMALE_HZ:
-                g = "female"
+            if v.size > 20:
+                sure = True
+                g = "female" if float(np.median(v)) > FEMALE_HZ else "male"
         out[sp] = g
+        if not sure:
+            unsure.add(sp)
+    for sp, v in text_gender_votes(lines).items():
+        if abs(v) >= 2 or (v and sp in unsure):
+            out[sp] = "male" if v > 0 else "female"
     return out
 
 

@@ -35,7 +35,7 @@ def f0_track(x: np.ndarray, sr=SR, frame=1024, hop=256, fmin=65.0, fmax=420.0):
         half = tau // 2
         ok_half = half >= tmin
         hv = np.where(ok_half, ac[np.arange(ac.shape[0]), np.clip(half, 0, ac.shape[1] - 1)], 0)
-        tau = np.where(ok_half & (hv > 0.85 * peak), half, tau)
+        tau = np.where(ok_half & (hv > 0.95 * peak), half, tau)
         voiced = (peak > 0.45) & (rms > 0.25 * energy_all)
         f0[a:a + 2000] = np.where(voiced, sr / np.maximum(tau, 1), 0)
     return times, f0

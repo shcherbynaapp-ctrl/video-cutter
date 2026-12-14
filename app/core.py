@@ -712,6 +712,9 @@ def process_item(item, opts, log, progress, job: Job) -> Path:
                 r = res["lines"].get(str(ln["id"]))
                 if r:
                     ln["text"], ln["speaker"] = r["text"], int(r["speaker"])
+            for k, v in (res.get("genders") or {}).items():
+                if v in ("male", "female"):
+                    genders[int(k)] = v
             seo = (res.get("seo") or []) + [{}] * n
             seo = seo[:n]
         except Cancelled:
