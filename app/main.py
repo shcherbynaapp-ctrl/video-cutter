@@ -1,10 +1,16 @@
-"""Video Cutter — вікно програми (CustomTkinter, темна тема)."""
+"""Video Cutter — вікно програми (CustomTkinter, темна тема).
+
+Вкладки: «Нове відео» (завантажити й нарізати), «Бібліотека» (частини з галочками і статусами,
+черга обробки), «Налаштування». Внизу — поточний етап, прогрес, черга, журнал.
+"""
 import json
 import os
 import queue
+import shutil
 import subprocess
 import sys
 import threading
+import time
 import traceback
 import tkinter as tk
 from pathlib import Path
@@ -15,7 +21,7 @@ import customtkinter as ctk
 import core
 
 APP_NAME = "Video Cutter"
-VERSION = os.environ.get("VC_VERSION", "1.0")
+VERSION = os.environ.get("VC_VERSION", "2.0")
 try:
     VERSION = (core.app_dir() / "version.txt").read_text().strip() or VERSION
 except OSError:
@@ -24,25 +30,134 @@ except OSError:
 ACCENT, ACCENT_H = "#E8335A", "#C42548"
 MUTED = "#9AA0AA"
 CARD = ("#F2F2F4", "#1E1F24")
+ROW = ("#E8E8EC", "#25262C")
+BTN, BTN_H = "#2B2D35", "#3A3C46"
+GREEN, YELLOW, RED = "#4CC38A", "#E0A43A", "#FF6B6B"
 
 STAGES = [("Завантаження", ("Отримую", "Завантаження")),
-          ("Субтитри", ("Прибираю вшиті",)),
           ("Розпізнавання", ("Розпізнавання",)),
           ("Голос і музика", ("Відділяю", "Підготовка")),
-          ("Хто говорить", ("Визначаю",)),
+          ("Персонажі", ("Визначаю", "Нарізка")),
+          ("Субтитри", ("Готую відео", "Прибираю вшиті")),
           ("Текст", ("Переписую",)),
           ("Озвучка", ("Озвучую", "Скорочую", "Переозвучую")),
           ("Збірка", ("Збираю",))]
 
+STATUS = {"new": ("○ не оброблено", MUTED), "queued": ("⏳ в черзі", YELLOW), "working": ("● обробляється", ACCENT),
+          "done": ("✅ готово", GREEN), "error": ("✖ помилка", RED)}
+
+AUTO = {"Нічого — лише нарізати": 0, "Першу частину": 1, "Перші 2 частини": 2, "Перші 3 частини": 3,
+        "Усі частини": 999}
+
 DEFAULTS = {
     "quality": "1080p", "model": list(core.MODELS)[0], "lang": "Авто",
-    "mode": "len", "minutes": 3.0, "count": 5, "trim_start": 0, "trim_end": 0,
-    "vertical": True, "label": False, "covers": True, "transcribe": True,
-    "delete_original": False, "hashtags": "",
-    "separate": True, "sep_model": "Якісно (Roformer)", "script": True,
+    "mode": "len", "minutes": 3.0, "count": 0, "trim_start": 0, "trim_end": 0,
+    "vertical": True, "label": False, "covers": True, "hashtags": "",
+    "sep_model": "Якісно (Roformer)", "script": True,
     "dub": True, "rewrite": True, "clean_subs": True, "review": False, "title_hook": True,
     "male_voice": "Ryan", "female_voice": "Serena", "shutdown": False, "keep_work": False,
+    "auto": "Нічого — лише нарізати",
 }
+
+TIPS = {
+    "links": "Вставте посилання на YouTube або TikTok — кожне з нового рядка. Можна кілька: вони стануть у чергу.",
+    "paste": "Вставити посилання з буфера обміну.",
+    "file": "Вибрати відеофайл з комп'ютера замість посилання.",
+    "clear": "Очистити поле посилань.",
+    "minutes": "Приблизна довжина однієї частини. Розріз завжди робиться на паузі між репліками, не посеред фрази.",
+    "auto": "Що зробити одразу після нарізки.\n«Нічого» — ролик просто з'явиться в «Бібліотеці», і ви самі виберете частини.\n"
+            "«Першу / перші N / усі» — ці частини одразу підуть на повну обробку (зручно на ніч).",
+    "start": "Завантажити відео, розпізнати текст, відділити голос від музики, визначити персонажів і нарізати на частини.\n"
+             "Це швидко (кілька хвилин). Важка обробка — потім, лише для вибраних частин.",
+    "stop": "Зупинити поточну роботу й очистити чергу. Готові частини лишаються.",
+    "shutdown": "Вимкнути комп'ютер через 2 хвилини після того, як черга закінчиться (скасувати: Win+R → shutdown /a).",
+    "log": "Показати або сховати журнал — докладні повідомлення про роботу.",
+    "process": "Повна обробка позначених частин: прибрати субтитри → переписати текст з емоціями → озвучити → підігнати → зібрати 9:16.\n"
+               "Можна додавати нові частини в чергу, поки йде робота.",
+    "sel_new": "Позначити всі ще не оброблені частини в усіх роликах.",
+    "sel_none": "Зняти всі позначки.",
+    "refresh": "Перечитати папку «Нарізки». Список і так оновлюється сам кожні кілька секунд.",
+    "open_root": "Відкрити папку «Нарізки» на робочому столі.",
+    "proj_folder": "Відкрити папку цього ролика.",
+    "proj_prompt": "Скопіювати промпт з текстом ролика — щоб переписати текст вручну в Claude або Gemini.",
+    "proj_delete": "Видалити ролик повністю (папку з усіма частинами). Без кошика — назавжди.",
+    "proj_all": "Позначити всі необроблені частини цього ролика.",
+    "part_check": "Позначити частину для обробки.",
+    "part_play": "Відкрити готове відео частини.",
+    "part_up": "Позначка «вже залито в TikTok» — щоб не плутатись. Натисніть ще раз, щоб зняти.",
+    "dub": "Озвучити частини новими голосами замість оригінальних. Музика й звуки з оригіналу зберігаються.",
+    "rewrite": "Локальна ШІ переписує розпізнаний текст живою мовою, виправляє помилки перекладу, "
+               "ставить емоцію кожній репліці і вкладає текст у час оригіналу. Також пише назву, опис і хештеги.",
+    "clean_subs": "Знайти й замалювати вшиті субтитри та ватермарки. Якщо тексту на відео немає — етап пропускається сам.",
+    "title_hook": "Велика назва-гачок у перші 3 секунди відео (її пише ШІ).",
+    "vertical": "Зробити відео 9:16 для TikTok (горизонтальне відео по центру, зверху й знизу розмитий фон). "
+                "Вимкніть, щоб лишити оригінальний формат.",
+    "review": "Перед озвучкою відкрити текст у Блокноті, щоб ви перевірили й виправили. Обробка чекає, поки ви натиснете OK.",
+    "male_voice": "Голос для першого чоловічого персонажа (інші чоловіки отримають інші голоси). "
+                  "У вже оброблених роликах голоси закріплені за персонажами й не зміняться.",
+    "female_voice": "Голос для першого жіночого персонажа. У вже оброблених роликах голоси не зміняться.",
+    "quality": "Якість завантаження відео.",
+    "lang": "Мова ролика. «Авто» визначає сама.",
+    "model": "Модель розпізнавання тексту. «Якісно» — точніше, на відеокарті все одно швидко.",
+    "sep_model": "Модель відділення голосу від музики.",
+    "count": "Різати рівно на стільки частин (0 — за довжиною частини з вкладки «Нове відео»).",
+    "trim_start": "Скільки секунд відрізати на початку (заставка).",
+    "trim_end": "Скільки секунд відрізати в кінці (титри).",
+    "label": "Напис «Частина N/M» угорі відео.",
+    "covers": "Зберігати обкладинку (кадр з назвою) для кожної частини.",
+    "script": "Зберігати запасний скрипт для ручної озвучки в Google AI Studio.",
+    "keep_work": "Не видаляти проміжні файли (для пошуку проблем). Займає багато місця.",
+    "hashtags": "Ваші хештеги — додаються в «Опис для TikTok.txt» до тих, що придумає ШІ.",
+}
+
+
+class Tip:
+    """Підказка при наведенні мишки."""
+
+    def __init__(self, widget, text):
+        self.w, self.text, self.win, self.job = widget, text, None, None
+        for seq, fn in (("<Enter>", self._enter), ("<Leave>", self._leave), ("<ButtonPress>", self._leave)):
+            try:
+                widget.bind(seq, fn, add="+")
+            except Exception:
+                pass
+
+    def _enter(self, _=None):
+        self._cancel()
+        self.job = self.w.after(450, self._show)
+
+    def _leave(self, _=None):
+        self._cancel()
+        if self.win:
+            self.win.destroy()
+            self.win = None
+
+    def _cancel(self):
+        if self.job:
+            try:
+                self.w.after_cancel(self.job)
+            except Exception:
+                pass
+            self.job = None
+
+    def _show(self):
+        if self.win:
+            return
+        x, y = self.w.winfo_pointerx() + 14, self.w.winfo_pointery() + 18
+        self.win = tw = tk.Toplevel(self.w)
+        tw.wm_overrideredirect(True)
+        try:
+            tw.attributes("-topmost", True)
+        except tk.TclError:
+            pass
+        tk.Label(tw, text=self.text, justify="left", bg="#2B2D35", fg="#F2F2F4", wraplength=360, padx=10, pady=7,
+                 font=("Segoe UI", 10), relief="solid", bd=1).pack()
+        tw.geometry(f"+{x}+{y}")
+
+
+def tip(widget, key_or_text):
+    Tip(widget, TIPS.get(key_or_text, key_or_text))
+    return widget
 
 
 def load_settings():
@@ -50,8 +165,8 @@ def load_settings():
     s = dict(DEFAULTS)
     try:
         old = json.loads(p.read_text(encoding="utf-8"))
-        if old.get("_v") == 2:
-            s.update(old)
+        if old.get("_v") in (2, 3):
+            s.update({k: v for k, v in old.items() if k in DEFAULTS})
     except (OSError, ValueError):
         pass
     return s
@@ -59,7 +174,7 @@ def load_settings():
 
 def save_settings(s):
     try:
-        (core.data_dir() / "settings.json").write_text(json.dumps(dict(s, _v=2), ensure_ascii=False, indent=1),
+        (core.data_dir() / "settings.json").write_text(json.dumps(dict(s, _v=3), ensure_ascii=False, indent=1),
                                                          encoding="utf-8")
     except OSError:
         pass
@@ -79,180 +194,406 @@ class App:
         import separation
         self.ai, self.separation = ai, separation
         self.root = root
-        self.q = queue.Queue()
+        self.q = queue.Queue()          # події від робочого потоку → інтерфейс
+        self.tasks = queue.Queue()      # черга завдань
+        self.pending = 0
         self.job = None
-        self.last_folder = None
+        self.did_work = False
         self.review_event = None
+        self.live = {}                  # (папка, n) → queued / working
+        self.sel = set()                # позначені частини (папка, n)
+        self.expanded = set()
+        self.lib_sig = None
         self.s = load_settings()
+        self.F = lambda size=13, w="normal": ctk.CTkFont(family="Segoe UI", size=size, weight=w)
         root.title(f"{APP_NAME} {VERSION}")
-        root.geometry("780x860")
-        root.minsize(680, 600)
+        root.geometry("860x960")
+        root.minsize(720, 640)
         ico = core.app_dir() / "icon.ico"
         if ico.exists() and core.IS_WIN:
             root.after(250, lambda: root.iconbitmap(str(ico)))
-        self.F = lambda size=13, w="normal": ctk.CTkFont(family="Segoe UI", size=size, weight=w)
+        try:
+            core.reset_interrupted()
+        except Exception:
+            pass
         self._build()
+        threading.Thread(target=self._loop, daemon=True).start()
         root.after(100, self._poll)
+        root.after(500, self._lib_tick)
         root.protocol("WM_DELETE_WINDOW", self._on_close)
 
-    # ------------------------------------------------------------ інтерфейс
-    def _switch(self, parent, text, key):
-        v = tk.BooleanVar(value=bool(self.s[key]))
+    # ============================================================ віджети-помічники
+    def _var(self, key, kind=tk.StringVar):
+        v = kind(value=self.s[key] if kind is not tk.StringVar else str(self.s[key]))
         setattr(self, "v_" + key, v)
-        sw = ctk.CTkSwitch(parent, text=text, variable=v, progress_color=ACCENT, font=self.F(13))
-        return sw
+        return v
+
+    def _switch(self, parent, text, key):
+        return tip(ctk.CTkSwitch(parent, text=text, variable=self._var(key, tk.BooleanVar), progress_color=ACCENT,
+                                 font=self.F(13)), key)
 
     def _check(self, parent, text, key):
-        v = tk.BooleanVar(value=bool(self.s[key]))
-        setattr(self, "v_" + key, v)
-        return ctk.CTkCheckBox(parent, text=text, variable=v, fg_color=ACCENT, hover_color=ACCENT_H,
-                               font=self.F(12), checkbox_width=20, checkbox_height=20)
+        return tip(ctk.CTkCheckBox(parent, text=text, variable=self._var(key, tk.BooleanVar), fg_color=ACCENT,
+                                   hover_color=ACCENT_H, font=self.F(12), checkbox_width=20, checkbox_height=20), key)
 
     def _menu(self, parent, key, values, width=170):
-        cur = self.s[key] if self.s[key] in values else values[0]
-        v = tk.StringVar(value=cur)
-        setattr(self, "v_" + key, v)
-        return ctk.CTkOptionMenu(parent, variable=v, values=values, width=width, fg_color="#2B2D35",
-                                 button_color="#34363F", button_hover_color=ACCENT_H, font=self.F(12),
-                                 dropdown_font=self.F(12))
+        if self.s[key] not in values:
+            self.s[key] = values[0]
+        return tip(ctk.CTkOptionMenu(parent, variable=self._var(key), values=values, width=width, fg_color=BTN,
+                                     button_color="#34363F", button_hover_color=ACCENT_H, font=self.F(12),
+                                     dropdown_font=self.F(12)), key)
 
+    def _entry(self, parent, key, width=70):
+        return tip(ctk.CTkEntry(parent, textvariable=self._var(key), width=width), key)
+
+    def _btn(self, parent, text, cmd, tipkey, **kw):
+        kw.setdefault("fg_color", BTN)
+        kw.setdefault("hover_color", BTN_H)
+        kw.setdefault("font", self.F(12))
+        kw.setdefault("height", 30)
+        return tip(ctk.CTkButton(parent, text=text, command=cmd, **kw), tipkey)
+
+    # ============================================================ побудова
     def _build(self):
-        main = ctk.CTkScrollableFrame(self.root, fg_color="transparent")
-        main.pack(fill="both", expand=True, padx=8, pady=8)
-        main.columnconfigure(0, weight=1)
-        self.main = main
-        r = 0
-        # шапка
-        head = ctk.CTkFrame(main, fg_color="transparent")
-        head.grid(row=r, column=0, sticky="ew", padx=10, pady=(6, 2)); r += 1
+        r = self.root
+        r.columnconfigure(0, weight=1)
+        r.rowconfigure(1, weight=1)
+        head = ctk.CTkFrame(r, fg_color="transparent")
+        head.grid(row=0, column=0, sticky="ew", padx=16, pady=(10, 0))
         ctk.CTkLabel(head, text="▶", font=self.F(26, "bold"), text_color=ACCENT).pack(side="left")
         ctk.CTkLabel(head, text=f" {APP_NAME}", font=self.F(24, "bold")).pack(side="left")
         ctk.CTkLabel(head, text=f"  v{VERSION}", font=self.F(12), text_color=MUTED).pack(side="left", pady=(8, 0))
-        ctk.CTkLabel(main, text="Вставте посилання → «Старт» → готові частини для TikTok з новим текстом і голосами",
-                     font=self.F(12), text_color=MUTED, anchor="w").grid(row=r, column=0, sticky="ew", padx=12); r += 1
+        self._btn(head, "📁 Нарізки", lambda: open_path(core.output_root()), "open_root", width=110).pack(side="right")
 
-        # посилання
-        card = ctk.CTkFrame(main, fg_color=CARD, corner_radius=14)
-        card.grid(row=r, column=0, sticky="ew", padx=6, pady=(10, 6)); r += 1
+        self.tabs = ctk.CTkTabview(r, segmented_button_selected_color=ACCENT,
+                                   segmented_button_selected_hover_color=ACCENT_H, corner_radius=14,
+                                   command=self._on_tab)
+        self.tabs.grid(row=1, column=0, sticky="nsew", padx=10, pady=(4, 0))
+        self.T_NEW, self.T_LIB, self.T_SET = "➕  Нове відео", "📚  Бібліотека", "⚙  Налаштування"
+        for t in (self.T_NEW, self.T_LIB, self.T_SET):
+            self.tabs.add(t)
+        try:
+            self.tabs._segmented_button.configure(font=self.F(14, "bold"))
+        except Exception:
+            pass
+        self._build_new(self.tabs.tab(self.T_NEW))
+        self._build_lib(self.tabs.tab(self.T_LIB))
+        self._build_set(self.tabs.tab(self.T_SET))
+        self._build_progress(r)
+
+    def _build_new(self, t):
+        t.columnconfigure(0, weight=1)
+        card = ctk.CTkFrame(t, fg_color=CARD, corner_radius=14)
+        card.grid(row=0, column=0, sticky="ew", padx=4, pady=(4, 8))
         card.columnconfigure(0, weight=1)
         ctk.CTkLabel(card, text="Посилання YouTube / TikTok (кожне з нового рядка) або файли",
-                     font=self.F(13, "bold"), anchor="w").grid(row=0, column=0, columnspan=4, sticky="ew",
-                                                              padx=14, pady=(12, 4))
-        self.links = ctk.CTkTextbox(card, height=110, font=self.F(13), corner_radius=10, border_width=1,
-                                    border_color="#3A3C46", wrap="none")
-        self.links.grid(row=1, column=0, columnspan=4, sticky="ew", padx=14)
+                     font=self.F(13, "bold"), anchor="w").grid(row=0, column=0, sticky="ew", padx=14, pady=(12, 4))
+        self.links = tip(ctk.CTkTextbox(card, height=150, font=self.F(13), corner_radius=10, border_width=1,
+                                        border_color="#3A3C46", wrap="none"), "links")
+        self.links.grid(row=1, column=0, sticky="ew", padx=14)
         bb = ctk.CTkFrame(card, fg_color="transparent")
-        bb.grid(row=2, column=0, columnspan=4, sticky="w", padx=10, pady=(6, 12))
-        for txt, cmd in (("Вставити", self._paste), ("Файл…", self._add_file),
-                         ("Очистити", lambda: self.links.delete("1.0", "end"))):
-            ctk.CTkButton(bb, text=txt, command=cmd, width=96, height=30, fg_color="#2B2D35",
-                          hover_color="#3A3C46", font=self.F(12)).pack(side="left", padx=4)
+        bb.grid(row=2, column=0, sticky="w", padx=10, pady=(6, 12))
+        for txt, cmd, k in (("Вставити", self._paste, "paste"), ("Файл…", self._add_file, "file"),
+                            ("Очистити", lambda: self.links.delete("1.0", "end"), "clear")):
+            self._btn(bb, txt, cmd, k, width=96).pack(side="left", padx=4)
 
-        # головні перемикачі
-        sw = ctk.CTkFrame(main, fg_color=CARD, corner_radius=14)
-        sw.grid(row=r, column=0, sticky="ew", padx=6, pady=6); r += 1
-        sw.columnconfigure((0, 1), weight=1)
-        items = [("Переозвучка новими голосами", "dub"), ("Переписати текст (ШІ)", "rewrite"),
-                 ("Прибрати вшиті субтитри", "clean_subs"), ("Назва-гачок у перші 3 с", "title_hook"),
-                 ("Вертикально 9:16", "vertical"), ("Зупинитись для перевірки тексту", "review")]
-        for i, (t, k) in enumerate(items):
-            self._switch(sw, t, k).grid(row=i // 2, column=i % 2, sticky="w", padx=16, pady=7)
+        opt = ctk.CTkFrame(t, fg_color=CARD, corner_radius=14)
+        opt.grid(row=1, column=0, sticky="ew", padx=4, pady=4)
+        ctk.CTkLabel(opt, text="Довжина частини, хв", font=self.F(13)).grid(row=0, column=0, padx=(16, 6), pady=12)
+        self._entry(opt, "minutes", 60).grid(row=0, column=1, sticky="w")
+        ctk.CTkLabel(opt, text="Після нарізки:", font=self.F(13)).grid(row=0, column=2, padx=(24, 6))
+        self._menu(opt, "auto", list(AUTO), 210).grid(row=0, column=3, sticky="w", padx=(0, 14))
 
-        # старт
-        go = ctk.CTkFrame(main, fg_color="transparent")
-        go.grid(row=r, column=0, sticky="ew", padx=6, pady=(8, 4)); r += 1
-        go.columnconfigure(0, weight=1)
-        self.btn_start = ctk.CTkButton(go, text="▶   СТАРТ", command=self._start, height=54, corner_radius=14,
-                                       fg_color=ACCENT, hover_color=ACCENT_H, font=self.F(19, "bold"))
-        self.btn_start.grid(row=0, column=0, sticky="ew")
-        self.btn_stop = ctk.CTkButton(go, text="■  Стоп", command=self._stop, height=54, width=110,
-                                      corner_radius=14, fg_color="#2B2D35", hover_color="#3A3C46",
-                                      font=self.F(14), state="disabled")
-        self.btn_stop.grid(row=0, column=1, padx=(8, 0))
+        self.btn_start = tip(ctk.CTkButton(t, text="▶   СТАРТ", command=self._start, height=56, corner_radius=14,
+                                           fg_color=ACCENT, hover_color=ACCENT_H, font=self.F(19, "bold")), "start")
+        self.btn_start.grid(row=2, column=0, sticky="ew", padx=4, pady=(10, 4))
+        ctk.CTkLabel(t, text="1) Вставте посилання → «Старт»: відео завантажиться й поріжеться на частини (кілька хвилин).\n"
+                             "2) У «Бібліотеці» позначте частини → «Обробити»: субтитри, новий текст, озвучка, збірка.\n"
+                             "Можна додавати ще посилання, поки йде робота, — вони стануть у чергу.",
+                     font=self.F(12), text_color=MUTED, justify="left", anchor="w").grid(
+            row=3, column=0, sticky="ew", padx=10, pady=(6, 0))
 
-        # прогрес
-        pc = ctk.CTkFrame(main, fg_color=CARD, corner_radius=14)
-        pc.grid(row=r, column=0, sticky="ew", padx=6, pady=6); r += 1
+    def _build_lib(self, t):
+        t.columnconfigure(0, weight=1)
+        t.rowconfigure(1, weight=1)
+        top = ctk.CTkFrame(t, fg_color="transparent")
+        top.grid(row=0, column=0, sticky="ew", padx=2, pady=(2, 6))
+        self._btn(top, "Позначити необроблені", self._sel_new, "sel_new").pack(side="left", padx=2)
+        self._btn(top, "Зняти позначки", self._sel_none, "sel_none").pack(side="left", padx=4)
+        self._btn(top, "⟳", lambda: self._refresh_lib(force=True), "refresh", width=36).pack(side="right")
+        self.lib = ctk.CTkScrollableFrame(t, fg_color="transparent")
+        self.lib.grid(row=1, column=0, sticky="nsew")
+        self.lib.columnconfigure(0, weight=1)
+        self.btn_process = tip(ctk.CTkButton(t, text="▶   Обробити позначені", command=self._process_selected,
+                                             height=50, corner_radius=14, fg_color=ACCENT, hover_color=ACCENT_H,
+                                             font=self.F(17, "bold")), "process")
+        self.btn_process.grid(row=2, column=0, sticky="ew", padx=2, pady=(8, 2))
+
+    def _build_set(self, t):
+        t.columnconfigure(0, weight=1)
+        t.rowconfigure(0, weight=1)
+        sf = ctk.CTkScrollableFrame(t, fg_color="transparent")
+        sf.grid(row=0, column=0, sticky="nsew")
+        sf.columnconfigure(0, weight=1)
+
+        def section(title, row):
+            ctk.CTkLabel(sf, text=title, font=self.F(14, "bold"), anchor="w").grid(
+                row=row, column=0, sticky="ew", padx=8, pady=(10, 2))
+            c = ctk.CTkFrame(sf, fg_color=CARD, corner_radius=14)
+            c.grid(row=row + 1, column=0, sticky="ew", padx=4, pady=2)
+            c.columnconfigure((0, 1), weight=1)
+            return c
+
+        c = section("Обробка частин", 0)
+        for i, (txt, k) in enumerate([("Переозвучка новими голосами", "dub"), ("Переписати текст і емоції (ШІ)", "rewrite"),
+                                      ("Прибрати вшиті субтитри", "clean_subs"), ("Назва-гачок у перші 3 с", "title_hook"),
+                                      ("Вертикально 9:16", "vertical"), ("Зупинитись для перевірки тексту", "review")]):
+            self._switch(c, txt, k).grid(row=i // 2, column=i % 2, sticky="w", padx=16, pady=7)
+
+        c = section("Голоси", 2)
+        L = lambda cc, txt, row, col: ctk.CTkLabel(cc, text=txt, font=self.F(12), text_color=MUTED).grid(  # noqa
+            row=row, column=col, sticky="w", padx=(16, 6), pady=6)
+        c.columnconfigure((0, 1, 2, 3), weight=1)
+        L(c, "Чоловічий", 0, 0)
+        self._menu(c, "male_voice", self.ai.MALE_VOICES, 130).grid(row=0, column=1, sticky="w")
+        L(c, "Жіночий", 0, 2)
+        self._menu(c, "female_voice", self.ai.FEMALE_VOICES, 130).grid(row=0, column=3, sticky="w")
+        ctk.CTkLabel(c, text="Голоси закріплюються за персонажами ролика — у всіх його частинах звучать однаково.",
+                     font=self.F(11), text_color=MUTED, anchor="w").grid(row=1, column=0, columnspan=4, sticky="ew",
+                                                                          padx=16, pady=(0, 8))
+
+        c = section("Завантаження і нарізка", 4)
+        c.columnconfigure((0, 1, 2, 3), weight=1)
+        L(c, "Якість відео", 0, 0)
+        self._menu(c, "quality", core.QUALITIES, 120).grid(row=0, column=1, sticky="w")
+        L(c, "Мова ролика", 0, 2)
+        self._menu(c, "lang", list(core.LANGS), 130).grid(row=0, column=3, sticky="w")
+        L(c, "Розпізнавання", 1, 0)
+        self._menu(c, "model", list(core.MODELS), 170).grid(row=1, column=1, sticky="w")
+        L(c, "Голос / музика", 1, 2)
+        self._menu(c, "sep_model", list(self.separation.SEP_MODELS), 170).grid(row=1, column=3, sticky="w")
+        L(c, "Рівно частин (0 = за хв)", 2, 0)
+        self._entry(c, "count").grid(row=2, column=1, sticky="w")
+        L(c, "Обрізати початок, с", 3, 0)
+        self._entry(c, "trim_start").grid(row=3, column=1, sticky="w")
+        L(c, "Обрізати кінець, с", 3, 2)
+        self._entry(c, "trim_end").grid(row=3, column=3, sticky="w", pady=(0, 8))
+
+        c = section("Додатково", 6)
+        for i, (txt, k) in enumerate([("Напис «Частина N/M»", "label"), ("Обкладинки", "covers"),
+                                      ("Скрипт для AI Studio", "script"), ("Зберігати робочі файли", "keep_work")]):
+            self._check(c, txt, k).grid(row=i // 2, column=i % 2, sticky="w", padx=16, pady=6)
+        ctk.CTkLabel(c, text="Свої хештеги", font=self.F(12), text_color=MUTED).grid(row=2, column=0, sticky="w",
+                                                                                   padx=16, pady=(4, 10))
+        self._entry(c, "hashtags", 360).grid(row=2, column=1, sticky="w", pady=(4, 10))
+
+    def _build_progress(self, r):
+        pc = ctk.CTkFrame(r, fg_color=CARD, corner_radius=14)
+        pc.grid(row=2, column=0, sticky="ew", padx=14, pady=(8, 4))
         pc.columnconfigure(0, weight=1)
-        self.status = ctk.CTkLabel(pc, text="Готово до роботи", font=self.F(13, "bold"), anchor="w")
-        self.status.grid(row=0, column=0, sticky="ew", padx=14, pady=(10, 4))
+        top = ctk.CTkFrame(pc, fg_color="transparent")
+        top.grid(row=0, column=0, sticky="ew", padx=12, pady=(10, 2))
+        top.columnconfigure(0, weight=1)
+        self.status = ctk.CTkLabel(top, text="Готово до роботи", font=self.F(13, "bold"), anchor="w")
+        self.status.grid(row=0, column=0, sticky="ew")
+        self.queue_lbl = ctk.CTkLabel(top, text="", font=self.F(12), text_color=YELLOW)
+        self.queue_lbl.grid(row=0, column=1, padx=8)
+        self._check(top, "Вимкнути ПК після черги", "shutdown").grid(row=0, column=2, padx=6)
+        self.btn_stop = self._btn(top, "■  Стоп", self._stop, "stop", width=90, state="disabled")
+        self.btn_stop.grid(row=0, column=3)
         self.pbar = ctk.CTkProgressBar(pc, progress_color=ACCENT, height=10, corner_radius=5)
         self.pbar.set(0)
-        self.pbar.grid(row=1, column=0, sticky="ew", padx=14)
+        self.pbar.grid(row=1, column=0, sticky="ew", padx=14, pady=(4, 0))
         st = ctk.CTkFrame(pc, fg_color="transparent")
-        st.grid(row=2, column=0, sticky="ew", padx=10, pady=(8, 10))
+        st.grid(row=2, column=0, sticky="ew", padx=10, pady=(6, 4))
         self.stage_lbls = []
         for i, (name, _) in enumerate(STAGES):
             lb = ctk.CTkLabel(st, text="○ " + name, font=self.F(11), text_color=MUTED)
-            lb.grid(row=i // 4, column=i % 4, sticky="w", padx=6, pady=1)
+            lb.grid(row=i // 4, column=i % 4, sticky="w", padx=6)
             st.columnconfigure(i % 4, weight=1)
             self.stage_lbls.append(lb)
+        self.log_btn = self._btn(pc, "▾ Журнал", self._toggle_log, "log", fg_color="transparent", width=90, height=24)
+        self.log_btn.grid(row=3, column=0, sticky="w", padx=8)
+        self.log_box = ctk.CTkTextbox(pc, height=130, font=ctk.CTkFont(family="Consolas", size=11), corner_radius=10,
+                                      state="disabled", wrap="word")
+        self.log_box.grid(row=4, column=0, sticky="ew", padx=10, pady=(0, 10))
 
-        # додатково
-        self.adv_btn = ctk.CTkButton(main, text="▸  Додатково", command=self._toggle_adv, fg_color="transparent",
-                                     hover_color="#2B2D35", anchor="w", font=self.F(13, "bold"), height=30)
-        self.adv_btn.grid(row=r, column=0, sticky="ew", padx=6, pady=(6, 0)); r += 1
-        self.adv = ctk.CTkFrame(main, fg_color=CARD, corner_radius=14)
-        self.adv_row = r; r += 1
-        self._build_adv(self.adv)
-
-        # журнал
-        self.log_box = ctk.CTkTextbox(main, height=170, font=ctk.CTkFont(family="Consolas", size=11),
-                                      corner_radius=10, state="disabled", wrap="word")
-        self.log_box.grid(row=r, column=0, sticky="ew", padx=6, pady=(8, 4)); r += 1
-        bot = ctk.CTkFrame(main, fg_color="transparent")
-        bot.grid(row=r, column=0, sticky="ew", padx=6, pady=(0, 8)); r += 1
-        ctk.CTkButton(bot, text="📁  Папка «Нарізки»", command=self._open_folder, fg_color="#2B2D35",
-                      hover_color="#3A3C46", font=self.F(12), height=32).pack(side="left")
-        ctk.CTkButton(bot, text="Скопіювати промпт для Claude / Gemini", command=self._copy_prompt,
-                      fg_color="#2B2D35", hover_color="#3A3C46", font=self.F(12), height=32).pack(side="left", padx=8)
-
-    def _build_adv(self, a):
-        a.columnconfigure((1, 3), weight=1)
-        L = lambda t, row, col: ctk.CTkLabel(a, text=t, font=self.F(12), text_color=MUTED).grid(
-            row=row, column=col, sticky="w", padx=(14, 6), pady=5)
-        L("Якість відео", 0, 0); self._menu(a, "quality", core.QUALITIES, 120).grid(row=0, column=1, sticky="w")
-        L("Мова ролика", 0, 2); self._menu(a, "lang", list(core.LANGS), 130).grid(row=0, column=3, sticky="w")
-        L("Розпізнавання", 1, 0); self._menu(a, "model", list(core.MODELS), 170).grid(row=1, column=1, sticky="w")
-        L("Голос/музика", 1, 2)
-        self._menu(a, "sep_model", list(self.separation.SEP_MODELS), 170).grid(row=1, column=3, sticky="w")
-        L("Чоловічий голос", 2, 0); self._menu(a, "male_voice", self.ai.MALE_VOICES, 130).grid(row=2, column=1,
-                                                                                                sticky="w")
-        L("Жіночий голос", 2, 2); self._menu(a, "female_voice", self.ai.FEMALE_VOICES, 130).grid(row=2, column=3,
-                                                                                                  sticky="w")
-        # нарізка
-        L("Довжина частини, хв", 3, 0)
-        self.v_minutes = tk.StringVar(value=str(self.s["minutes"]))
-        ctk.CTkEntry(a, textvariable=self.v_minutes, width=70).grid(row=3, column=1, sticky="w")
-        L("Або рівно частин (0 = за довжиною)", 3, 2)
-        self.v_count = tk.StringVar(value=str(self.s["count"] if self.s["mode"] == "count" else 0))
-        ctk.CTkEntry(a, textvariable=self.v_count, width=70).grid(row=3, column=3, sticky="w")
-        L("Обрізати початок, с", 4, 0)
-        self.v_ts = tk.StringVar(value=str(self.s["trim_start"]))
-        ctk.CTkEntry(a, textvariable=self.v_ts, width=70).grid(row=4, column=1, sticky="w")
-        L("Обрізати кінець, с", 4, 2)
-        self.v_te = tk.StringVar(value=str(self.s["trim_end"]))
-        ctk.CTkEntry(a, textvariable=self.v_te, width=70).grid(row=4, column=3, sticky="w")
-        L("Свої хештеги", 5, 0)
-        self.v_hashtags = tk.StringVar(value=self.s["hashtags"])
-        ctk.CTkEntry(a, textvariable=self.v_hashtags).grid(row=5, column=1, columnspan=3, sticky="ew", padx=(0, 14))
-        chk = ctk.CTkFrame(a, fg_color="transparent")
-        chk.grid(row=6, column=0, columnspan=4, sticky="ew", padx=10, pady=(6, 12))
-        for i, (t, k) in enumerate([("Напис «Частина N/M»", "label"), ("Обкладинки", "covers"),
-                                    ("Скрипт для AI Studio", "script"), ("Видаляти оригінал", "delete_original"),
-                                    ("Зберігати робочі файли", "keep_work"),
-                                    ("Вимкнути ПК після черги", "shutdown")]):
-            self._check(chk, t, k).grid(row=i // 3, column=i % 3, sticky="w", padx=6, pady=4)
-
-    def _toggle_adv(self):
-        if self.adv.winfo_ismapped():
-            self.adv.grid_forget()
-            self.adv_btn.configure(text="▸  Додатково")
+    def _toggle_log(self):
+        if self.log_box.winfo_ismapped():
+            self.log_box.grid_forget()
+            self.log_btn.configure(text="▸ Журнал")
         else:
-            self.adv.grid(row=self.adv_row, column=0, sticky="ew", padx=6, pady=(2, 6))
-            self.adv_btn.configure(text="▾  Додатково")
+            self.log_box.grid(row=4, column=0, sticky="ew", padx=10, pady=(0, 10))
+            self.log_btn.configure(text="▾ Журнал")
 
-    # ------------------------------------------------------------ дії
+    # ============================================================ бібліотека
+    def _on_tab(self):
+        if self.tabs.get() == self.T_LIB:
+            self._refresh_lib(force=True)
+
+    def _lib_tick(self):
+        try:
+            if self.tabs.get() == self.T_LIB:
+                self._refresh_lib()
+        except Exception:
+            traceback.print_exc()
+        self.root.after(3000, self._lib_tick)
+
+    def _status_of(self, folder, part):
+        return self.live.get((str(folder), part["n"])) or core.part_status(folder, part)
+
+    def _refresh_lib(self, force=False):
+        projs = core.list_projects()
+        sig = tuple((str(d), p.get("state"), tuple((x["n"], self._status_of(d, x), x.get("uploaded")) for x in p["parts"]))
+                    for d, p in projs)
+        if sig == self.lib_sig and not force:
+            return
+        self.lib_sig = sig
+        valid = {(str(d), x["n"]) for d, p in projs for x in p["parts"]}
+        self.sel &= valid
+        for w in self.lib.winfo_children():
+            w.destroy()
+        if not projs:
+            ctk.CTkLabel(self.lib, text="Тут з'являться ваші ролики.\nДодайте посилання на вкладці «Нове відео».",
+                         font=self.F(14), text_color=MUTED).grid(row=0, column=0, pady=60)
+        for i, (d, p) in enumerate(projs):
+            self._project_card(i, d, p)
+        self._update_process_btn()
+
+    def _project_card(self, row, d, p):
+        key = str(d)
+        card = ctk.CTkFrame(self.lib, fg_color=CARD, corner_radius=12)
+        card.grid(row=row, column=0, sticky="ew", padx=2, pady=4)
+        card.columnconfigure(1, weight=1)
+        parts = p.get("parts", [])
+        sts = [self._status_of(d, x) for x in parts]
+        done, up = sts.count("done"), sum(1 for x in parts if x.get("uploaded"))
+        busy = any(s in ("working", "queued") for s in sts)
+        if p.get("state") == "ready" and (busy or key in self.expanded or not self.expanded and row == 0):
+            self.expanded.add(key)
+        opened = key in self.expanded
+        arrow = ctk.CTkButton(card, text="▾" if opened else "▸", width=30, height=30, fg_color="transparent",
+                              hover_color=BTN_H, font=self.F(15), command=lambda: self._toggle_proj(key))
+        arrow.grid(row=0, column=0, padx=(6, 0), pady=6)
+        title = p.get("title", d.name)
+        lbl = ctk.CTkLabel(card, text=title if len(title) < 60 else title[:57] + "…", font=self.F(14, "bold"),
+                           anchor="w", cursor="hand2")
+        lbl.grid(row=0, column=1, sticky="ew", padx=6)
+        lbl.bind("<Button-1>", lambda e: self._toggle_proj(key))
+        if p.get("state") != "ready":
+            info, col = ("⏳ готується…" if self.job else "⚠ нарізку перервано — видаліть і додайте знову"), YELLOW
+        else:
+            info, col = f"✅ {done}/{len(parts)}   📤 {up}", (GREEN if done == len(parts) and parts else MUTED)
+        ctk.CTkLabel(card, text=info, font=self.F(12), text_color=col).grid(row=0, column=2, padx=6)
+        bb = ctk.CTkFrame(card, fg_color="transparent")
+        bb.grid(row=0, column=3, padx=(0, 6))
+        self._btn(bb, "☑", lambda: self._sel_project(d, p), "proj_all", width=32).pack(side="left", padx=2)
+        self._btn(bb, "📝", lambda: self._copy_prompt(d), "proj_prompt", width=32).pack(side="left", padx=2)
+        self._btn(bb, "📁", lambda: open_path(d), "proj_folder", width=32).pack(side="left", padx=2)
+        self._btn(bb, "🗑", lambda: self._delete_project(d, p), "proj_delete", width=32,
+                  hover_color="#7A2433").pack(side="left", padx=2)
+        if not opened or p.get("state") != "ready":
+            return
+        lines = p.get("lines", [])
+        box = ctk.CTkFrame(card, fg_color="transparent")
+        box.grid(row=1, column=0, columnspan=4, sticky="ew", padx=8, pady=(0, 8))
+        box.columnconfigure(3, weight=1)
+        for j, part in enumerate(parts):
+            n = part["n"]
+            st = sts[j]
+            k = (key, n)
+            v = tk.BooleanVar(value=k in self.sel)
+            cb = ctk.CTkCheckBox(box, text=f"Частина {n:02d}", variable=v, fg_color=ACCENT, hover_color=ACCENT_H,
+                                 font=self.F(12, "bold"), checkbox_width=20, checkbox_height=20, width=120,
+                                 command=lambda k=k, v=v: self._toggle_sel(k, v.get()))
+            cb.grid(row=j, column=0, sticky="w", pady=2)
+            tip(cb, "part_check")
+            if st in ("working", "queued"):
+                cb.configure(state="disabled")
+            ctk.CTkLabel(box, text=f"{core.fmt_ts(part['start'], False)}–{core.fmt_ts(part['end'], False)}",
+                         font=self.F(12), text_color=MUTED).grid(row=j, column=1, padx=8)
+            txt, colr = STATUS.get(st, STATUS["new"])
+            sl = ctk.CTkLabel(box, text=txt, font=self.F(12), text_color=colr, width=130, anchor="w")
+            sl.grid(row=j, column=2, padx=4)
+            if st == "error" and part.get("error"):
+                tip(sl, "Помилка: " + part["error"])
+            first = next((ln.get("orig", ln["text"]) for ln in lines if part["start"] - 0.01 <= ln["start"] < part["end"]), "")
+            ctk.CTkLabel(box, text=(first[:48] + "…") if len(first) > 48 else first, font=self.F(11),
+                         text_color=MUTED, anchor="w").grid(row=j, column=3, sticky="ew", padx=6)
+            play = self._btn(box, "▶", lambda n=n: open_path(core.part_video(d, n)), "part_play", width=32, height=26)
+            play.grid(row=j, column=4, padx=2)
+            if st != "done":
+                play.configure(state="disabled")
+            upl = part.get("uploaded")
+            self._btn(box, "📤 залито" if upl else "📤", lambda n=n, u=upl: self._set_uploaded(d, n, not u),
+                      "part_up", width=86 if upl else 32, height=26, fg_color="#2E6B4F" if upl else BTN
+                      ).grid(row=j, column=5, padx=2)
+
+    def _toggle_proj(self, key):
+        if key in self.expanded:
+            self.expanded.discard(key)
+        else:
+            self.expanded.add(key)
+        self._refresh_lib(force=True)
+
+    def _toggle_sel(self, k, on):
+        (self.sel.add if on else self.sel.discard)(k)
+        self._update_process_btn()
+
+    def _update_process_btn(self):
+        n = len(self.sel)
+        self.btn_process.configure(text=f"▶   Обробити позначені ({n})" if n else "Позначте частини для обробки",
+                                   state="normal" if n else "disabled")
+
+    def _sel_new(self):
+        for d, p in core.list_projects():
+            for x in p.get("parts", []):
+                if self._status_of(d, x) in ("new", "error"):
+                    self.sel.add((str(d), x["n"]))
+                    self.expanded.add(str(d))
+        self._refresh_lib(force=True)
+
+    def _sel_none(self):
+        self.sel.clear()
+        self._refresh_lib(force=True)
+
+    def _sel_project(self, d, p):
+        keys = {(str(d), x["n"]) for x in p.get("parts", []) if self._status_of(d, x) in ("new", "error")}
+        if keys and keys <= self.sel:
+            self.sel -= keys
+        else:
+            self.sel |= keys
+        self.expanded.add(str(d))
+        self._refresh_lib(force=True)
+
+    def _set_uploaded(self, d, n, val):
+        try:
+            core.update_part(d, n, uploaded=val)
+        except Exception as e:
+            messagebox.showerror(APP_NAME, str(e))
+        self._refresh_lib(force=True)
+
+    def _delete_project(self, d, p):
+        if any(self._status_of(d, x) in ("working", "queued") for x in p.get("parts", [])):
+            messagebox.showinfo(APP_NAME, "Цей ролик зараз у черзі або обробляється. Спершу натисніть «Стоп».")
+            return
+        if not messagebox.askyesno(APP_NAME, f"Видалити ролик «{p.get('title', d.name)}» з усіма частинами?\n"
+                                             "Це назавжди."):
+            return
+        shutil.rmtree(d, ignore_errors=True)
+        self._refresh_lib(force=True)
+
+    def _copy_prompt(self, d):
+        p = Path(d) / "Промпт для ШІ.txt"
+        if not p.exists():
+            messagebox.showinfo(APP_NAME, "Для цього ролика промпту немає (текст не розпізнано).")
+            return
+        self.root.clipboard_clear()
+        self.root.clipboard_append(p.read_text(encoding="utf-8"))
+        messagebox.showinfo(APP_NAME, "Промпт скопійовано. Вставте його в Claude або Gemini.\n"
+                                      "Відповідь можна вставити у «Перевірка тексту.txt», якщо увімкнено перевірку тексту.")
+
+    # ============================================================ дії
     def _paste(self):
         try:
             txt = self.root.clipboard_get().strip()
@@ -270,39 +611,31 @@ class App:
             cur = self.links.get("1.0", "end").strip()
             self.links.insert("end", ("\n" if cur else "") + p)
 
-    def _open_folder(self):
-        open_path(self.last_folder or core.output_root())
-
-    def _copy_prompt(self):
-        cands = []
-        if self.last_folder:
-            cands.append(Path(self.last_folder) / "Промпт для ШІ.txt")
-        cands += sorted(core.output_root().glob("*/Промпт для ШІ.txt"), key=lambda p: p.stat().st_mtime,
-                        reverse=True)
-        for p in cands:
-            if p.exists():
-                self.root.clipboard_clear()
-                self.root.clipboard_append(p.read_text(encoding="utf-8"))
-                messagebox.showinfo(APP_NAME, f"Промпт скопійовано ({p.parent.name}).\n"
-                                              "Вставте його в Claude або Gemini, а відповідь — у «Перевірка тексту.txt».")
-                return
-        messagebox.showinfo(APP_NAME, "Промпт з'явиться після розпізнавання першого ролика.")
-
     def _collect(self):
-        def num(var, default, cast=float):
+        def num(key, default, cast=float):
             try:
-                return cast(float(str(var.get()).replace(",", ".")))
-            except (tk.TclError, ValueError):
+                return cast(float(str(getattr(self, "v_" + key).get()).replace(",", ".")))
+            except (tk.TclError, ValueError, AttributeError):
                 return default
-        s = {k: getattr(self, "v_" + k).get() for k in DEFAULTS
-             if hasattr(self, "v_" + k) and k not in ("minutes", "count", "trim_start", "trim_end", "hashtags")}
-        cnt = num(self.v_count, 0, int)
-        s.update({"minutes": max(0.5, num(self.v_minutes, 3.0)), "count": max(1, cnt) if cnt else 5,
-                  "mode": "count" if cnt > 0 else "len", "trim_start": num(self.v_ts, 0, int),
-                  "trim_end": num(self.v_te, 0, int), "hashtags": self.v_hashtags.get(), "transcribe": True})
-        self.s = dict(DEFAULTS, **s)
-        save_settings(self.s)
-        return dict(self.s)
+        s = dict(self.s)
+        for k in DEFAULTS:
+            v = getattr(self, "v_" + k, None)
+            if v is not None and k not in ("minutes", "count", "trim_start", "trim_end"):
+                s[k] = v.get()
+        cnt = num("count", 0, int)
+        s.update({"minutes": max(0.5, num("minutes", 3.0)), "count": max(0, cnt),
+                  "mode": "count" if cnt > 0 else "len", "trim_start": num("trim_start", 0, int),
+                  "trim_end": num("trim_end", 0, int)})
+        self.s = s
+        save_settings(s)
+        o = dict(s, transcribe=True, value=s["count"] if cnt > 0 else s["minutes"])
+        o["review_cb"] = self._review_wait
+        return o
+
+    def _enqueue(self, task):
+        self.pending += 1
+        self.tasks.put(task)
+        self._update_queue()
 
     def _start(self):
         items = [x.strip().strip('"') for x in self.links.get("1.0", "end").splitlines() if x.strip()]
@@ -310,21 +643,44 @@ class App:
             messagebox.showinfo(APP_NAME, "Вставте посилання на відео або виберіть файл.")
             return
         opts = self._collect()
-        opts["value"] = opts["minutes"] if opts["mode"] == "len" else opts["count"]
-        opts["review_cb"] = self._review_wait
-        self.job = core.Job()
-        self.btn_start.configure(state="disabled")
-        self.btn_stop.configure(state="normal")
-        self._clear_log()
-        self._stage(-1)
-        threading.Thread(target=self._worker, args=(items, opts, self.job), daemon=True).start()
+        for it in items:
+            self._enqueue({"kind": "prepare", "item": it, "opts": opts, "auto": AUTO.get(opts.get("auto"), 0)})
+        self.links.delete("1.0", "end")
+        self._log(f"Додано в чергу: {len(items)} відео")
+
+    def _process_selected(self):
+        if not self.sel:
+            return
+        opts = self._collect()
+        by = {}
+        for f, n in sorted(self.sel):
+            by.setdefault(f, []).append(n)
+        for f, nums in by.items():
+            for n in nums:
+                self.live[(f, n)] = "queued"
+            self._enqueue({"kind": "parts", "folder": f, "nums": nums, "opts": opts})
+        self.sel.clear()
+        self._refresh_lib(force=True)
 
     def _stop(self):
+        dropped = 0
+        while True:
+            try:
+                t = self.tasks.get_nowait()
+                dropped += 1
+                if t.get("kind") == "parts":
+                    for n in t["nums"]:
+                        self.live.pop((t["folder"], n), None)
+            except queue.Empty:
+                break
+        self.pending -= dropped
         if self.job:
             self.job.cancel()
-            if self.review_event:
-                self.review_event.set()
-            self.status.configure(text="Зупиняю…")
+        if self.review_event:
+            self.review_event.set()
+        self.status.configure(text="Зупиняю…")
+        self._update_queue()
+        self.lib_sig = None
 
     def _review_wait(self, path):
         ev = threading.Event()
@@ -333,44 +689,75 @@ class App:
         ev.wait()
         self.review_event = None
 
-    def _worker(self, items, opts, job):
-        log = lambda m: self.q.put(("log", m))  # noqa
-        done = []
-        for i, item in enumerate(items, 1):
-            prefix = f"[{i}/{len(items)}] " if len(items) > 1 else ""
-            prog = lambda stage, frac, p=prefix: self.q.put(("prog", p, stage, frac))  # noqa
-            log(f"{prefix}▶ {item}")
+    # ============================================================ робочий потік
+    def _loop(self):
+        while True:
+            t = self.tasks.get()
+            job = self.job = core.Job()
+            self.q.put(("busy",))
+            log = lambda m: self.q.put(("log", m))  # noqa
+            prog = lambda stage, frac: self.q.put(("prog", stage, frac))  # noqa
             try:
-                folder = core.process_item(item, opts, log, prog, job)
-                done.append(folder)
-                self.q.put(("folder", folder))
-                log(f"{prefix}✔ Готово: {folder}")
+                if t["kind"] == "prepare":
+                    log(f"▶ {t['item']}")
+                    folder = core.prepare_item(t["item"], t["opts"], log, prog, job)
+                    self.q.put(("refresh",))
+                    p = core.load_project(folder)
+                    nums = [x["n"] for x in p["parts"]][:t["auto"]]
+                    if nums:
+                        for n in nums:
+                            self.q.put(("live", str(folder), n, "queued"))
+                        self.q.put(("enqueue", {"kind": "parts", "folder": str(folder), "nums": nums,
+                                                "opts": t["opts"]}))
+                    log(f"✔ Нарізано: {folder.name}")
+                else:
+                    log(f"▶ Обробка: {Path(t['folder']).name}, частини {', '.join(map(str, t['nums']))}")
+                    core.process_parts(t["folder"], t["nums"], t["opts"], log, prog, job,
+                                       on_status=lambda f, n, st, err: self.q.put(("live", str(f), n, st)))
+                    log("✔ Готово")
+                self.did_work = True
             except core.Cancelled:
                 log("Зупинено.")
-                break
+                if t["kind"] == "parts":
+                    for n in t["nums"]:
+                        try:
+                            core.update_part(t["folder"], n, status="new")
+                        except Exception:
+                            pass
             except Exception as e:
                 tb = traceback.format_exc()
                 try:
                     with open(core.data_dir() / "log.txt", "a", encoding="utf-8") as fh:
-                        fh.write(f"\n--- {item}\n{tb}")
+                        fh.write(f"\n--- {t.get('item') or t.get('folder')}\n{tb}")
                 except OSError:
                     pass
-                log(f"{prefix}✖ Помилка: {friendly_error(e)}")
-        if done and opts.get("shutdown") and core.IS_WIN and not job.cancelled:
-            subprocess.Popen(["shutdown", "/s", "/t", "120"], creationflags=core.NO_WINDOW)
-            log("Комп'ютер вимкнеться через 2 хв (скасувати: Win+R → shutdown /a).")
-        self.q.put(("done", done))
+                log(f"✖ Помилка: {friendly_error(e)}")
+                if t["kind"] == "parts":
+                    for n in t["nums"]:
+                        try:
+                            core.update_part(t["folder"], n, status="error", error=str(e)[-300:])
+                        except Exception:
+                            pass
+            finally:
+                self.job = None
+                self.q.put(("task_done", t, job.cancelled))
 
-    # ------------------------------------------------------------ черга подій
+    # ============================================================ події
     def _stage(self, idx):
         for i, lb in enumerate(self.stage_lbls):
             name = STAGES[i][0]
             if i < idx:
-                lb.configure(text="✓ " + name, text_color="#4CC38A")
+                lb.configure(text="✓ " + name, text_color=GREEN)
             elif i == idx:
                 lb.configure(text="● " + name, text_color=ACCENT)
             else:
                 lb.configure(text="○ " + name, text_color=MUTED)
+
+    def _update_queue(self):
+        busy = self.pending > 0
+        waiting = max(0, self.pending - (1 if self.job else 0))
+        self.queue_lbl.configure(text=f"у черзі: {waiting}" if waiting else "")
+        self.btn_stop.configure(state="normal" if busy else "disabled")
 
     def _poll(self):
         try:
@@ -380,18 +767,27 @@ class App:
                 if kind == "log":
                     self._log(msg[1])
                 elif kind == "prog":
-                    _, prefix, stage, frac = msg
-                    self.status.configure(text=f"{prefix}{stage}… {int(frac * 100)}%" if frac < 1
-                                          else prefix + stage)
+                    _, stage, frac = msg
+                    self.status.configure(text=f"{stage}… {int(frac * 100)}%" if frac < 1 else stage)
                     self.pbar.set(max(0.0, min(1.0, frac)))
                     for i, (_, keys) in enumerate(STAGES):
                         if stage.startswith(keys):
                             self._stage(i)
                             break
-                    if stage == "Готово":
-                        self._stage(len(STAGES))
-                elif kind == "folder":
-                    self.last_folder = msg[1]
+                elif kind == "busy":
+                    self._stage(-1)
+                    self._update_queue()
+                elif kind == "live":
+                    _, f, n, st = msg
+                    if st in ("queued", "working"):
+                        self.live[(f, n)] = st
+                    else:
+                        self.live.pop((f, n), None)
+                    self.lib_sig = None
+                elif kind == "enqueue":
+                    self._enqueue(msg[1])
+                elif kind == "refresh":
+                    self.lib_sig = None
                 elif kind == "review":
                     _, path, ev = msg
                     open_path(path)
@@ -399,36 +795,47 @@ class App:
                                                   "(можна вставити відповідь Claude/Gemini).\n"
                                                   "Збережіть файл і натисніть OK — продовжу озвучку.")
                     ev.set()
-                elif kind == "done":
-                    self.btn_start.configure(state="normal")
-                    self.btn_stop.configure(state="disabled")
-                    done = msg[1]
-                    self.status.configure(text=f"Готово: оброблено {len(done)}" if done else "Готово до роботи")
-                    if done and not self.s.get("shutdown"):
-                        open_path(done[-1] if len(done) == 1 else core.output_root())
-                    self.job = None
+                elif kind == "task_done":
+                    _, t, cancelled = msg
+                    self.pending = max(0, self.pending - 1)
+                    if t["kind"] == "parts":
+                        for n in t["nums"]:
+                            self.live.pop((t["folder"], n), None)
+                    self.lib_sig = None
+                    self._update_queue()
+                    if self.pending == 0:
+                        self.pbar.set(0)
+                        self.status.configure(text="Черга виконана" if self.did_work and not cancelled
+                                              else "Готово до роботи")
+                        if self.did_work and not cancelled and self.v_shutdown.get() and core.IS_WIN:
+                            subprocess.Popen(["shutdown", "/s", "/t", "120"], creationflags=core.NO_WINDOW)
+                            self._log("Комп'ютер вимкнеться через 2 хв (скасувати: Win+R → shutdown /a).")
+                        self.did_work = False
+                    if self.tabs.get() == self.T_LIB:
+                        self._refresh_lib()
         except queue.Empty:
             pass
         self.root.after(100, self._poll)
 
     def _log(self, m):
         self.log_box.configure(state="normal")
-        self.log_box.insert("end", m + "\n")
+        self.log_box.insert("end", time.strftime("%H:%M ") + m + "\n")
         self.log_box.see("end")
         self.log_box.configure(state="disabled")
 
-    def _clear_log(self):
-        self.log_box.configure(state="normal")
-        self.log_box.delete("1.0", "end")
-        self.log_box.configure(state="disabled")
-
     def _on_close(self):
-        if self.job and not messagebox.askyesno(APP_NAME, "Обробка ще йде. Зупинити й вийти?"):
+        if self.pending and not messagebox.askyesno(APP_NAME, "Обробка ще йде. Зупинити й вийти?"):
             return
-        if self.job:
+        if self.pending:
             self._stop()
         self._collect()
         self.root.destroy()
+
+
+def make_root():
+    ctk.set_appearance_mode("dark")
+    ctk.set_default_color_theme("blue")
+    return ctk.CTk()
 
 
 def friendly_error(e):
@@ -445,10 +852,6 @@ def friendly_error(e):
     return m[:400]
 
 
-def make_root():
-    ctk.set_appearance_mode("dark")
-    ctk.set_default_color_theme("blue")
-    return ctk.CTk()
 
 
 # ---------------------------------------------------------------- самоперевірки (CI)
@@ -483,30 +886,54 @@ def selftest(out_path):
     Path(out_path).write_text("\n".join(lines), encoding="utf-8")
 
 
+def _demo_project():
+    """Демо-ролик для скріншота інтерфейсу в CI."""
+    d = core.output_root() / "Демо — Наречена генерала"
+    d.mkdir(parents=True, exist_ok=True)
+    parts = []
+    for i, st in enumerate(["done", "done", "error", "new", "new"], 1):
+        parts.append({"n": i, "start": (i - 1) * 185.0, "end": i * 185.0, "status": st, "uploaded": i == 1,
+                      "error": "приклад помилки" if st == "error" else ""})
+        if st == "done":
+            core.part_dir(d, i).mkdir(exist_ok=True)
+            core.part_video(d, i).write_bytes(b"0")
+    lines = [{"id": i, "speaker": 1, "start": (i - 1) * 185.0 + 1, "end": (i - 1) * 185.0 + 3,
+              "text": t, "orig": t} for i, t in enumerate(["Ты правда думала, что я тебя не найду?",
+                                                           "Генерал вернулся раньше, чем все ждали.",
+                                                           "Эта свадьба не состоится!", "Кто прислал это письмо?",
+                                                           "Я всё помню, сестра."], 1)]
+    core.save_project(d, {"v": 2, "title": "Наречена генерала — серія 1", "created": "2099-01-01 00:00:00",
+                          "state": "ready", "parts": parts, "lines": lines, "source": "оригінал.mp4"})
+    return d
+
+
 def selftest_ui(out_png):
-    """Скріншот вікна (звичайний і з «Додатково») для перегляду без Windows."""
+    """Скріншоти трьох вкладок для перегляду без Windows."""
     from PIL import Image, ImageGrab
     core.setup_env()
+    demo = _demo_project()
     root = make_root()
     app = App(root)
-    root.geometry("780x980+0+0")
+    root.geometry("860x960+0+0")
     shots = []
+    steps = [lambda: None,
+             lambda: (app.tabs.set(app.T_LIB), app._on_tab(), app.live.__setitem__((str(demo), 4), "working"),
+                      app.sel.add((str(demo), 5)), app._refresh_lib(force=True),
+                      app.status.configure(text="Озвучую… 42%"), app.pbar.set(0.42), app._stage(6)),
+             lambda: app.tabs.set(app.T_SET)]
 
-    def grab(step=0):
+    def grab(i=0):
         root.update()
-        x, y = root.winfo_rootx(), root.winfo_rooty()
-        w, h = root.winfo_width(), root.winfo_height()
-        try:
-            shots.append(ImageGrab.grab(bbox=(x, y, x + w, y + h), all_screens=True))
-        except Exception:
-            shots.append(ImageGrab.grab())
-        if step == 0:
-            app._log("Приклад журналу: усе гаразд.")
-            app._stage(3)
-            app.status.configure(text="Відділяю голос від музики… 42%")
-            app.pbar.set(0.42)
-            app._toggle_adv()
-            root.after(1200, lambda: grab(1))
+        if i > 0:
+            x, y = root.winfo_rootx(), root.winfo_rooty()
+            w, h = root.winfo_width(), root.winfo_height()
+            try:
+                shots.append(ImageGrab.grab(bbox=(x, y, x + w, y + h), all_screens=True))
+            except Exception:
+                shots.append(ImageGrab.grab())
+        if i < len(steps):
+            steps[i]()
+            root.after(1200, lambda: grab(i + 1))
         else:
             W = sum(s.width for s in shots)
             img = Image.new("RGB", (W, max(s.height for s in shots)))
@@ -515,6 +942,7 @@ def selftest_ui(out_png):
                 img.paste(s, (xo, 0))
                 xo += s.width
             img.save(out_png)
+            shutil.rmtree(demo, ignore_errors=True)
             root.destroy()
 
     root.after(1500, grab)
@@ -522,9 +950,10 @@ def selftest_ui(out_png):
 
 
 def selftest_ai(out_path):
-    """CI (процесор): модулі ШІ + наскрізна обробка короткого ролика з малими моделями."""
+    """CI (процесор): модулі ШІ + наскрізна обробка: нарізка → частина 1 з малими моделями."""
     lines, ok = [], True
     try:
+        import numpy as np
         core.setup_env()
         import ai
         import dub
@@ -533,27 +962,20 @@ def selftest_ai(out_path):
         tmp.mkdir(exist_ok=True)
         job = core.Job()
         ai.ensure(log, lambda f: None, job)
-        # озвучка (вона ж дасть живу мову для наскрізного тесту)
         phrases = [("Ryan", "Привет! Я так долго тебя искал, где ты была всё это время?"),
                    ("Serena", "Я ждала тебя у старого моста, но ты так и не пришёл."),
                    ("Ryan", "Прости меня. Больше я тебя никогда не оставлю.")]
-        items = [{"text": t, "voice": v, "instruct": ai.TTS_INSTRUCT, "out": str(tmp / f"p{i}.wav")}
+        items = [{"text": t, "voice": v, "instruct": ai.instruct("neutral"), "out": str(tmp / f"p{i}.wav")}
                  for i, (v, t) in enumerate(phrases)]
         for it in items:
             Path(it["out"]).unlink(missing_ok=True)
         ai.run("tts", {"items": items, "language": "ru", "small": True}, log, lambda f: None, job)
-        for it in items:
-            lines.append(f"tts {Path(it['out']).name}: {Path(it['out']).stat().st_size} bytes")
-        # тестове відео: фрази з паузами + вшитий субтитр
         speech = []
         for it in items:
-            speech += [dub.read_audio(it["out"], sr=44100), __import__("numpy").zeros(44100, "float32")]
-        import numpy as np
+            speech += [dub.read_audio(it["out"], sr=44100), np.zeros(44100, "float32")]
         dub.write_wav(tmp / "speech.wav", np.concatenate(speech), sr=44100)
         dur = sum(x.size for x in speech) / 44100
-        font = core.find_font()
-        import shutil
-        shutil.copyfile(font, tmp / "_font.ttf")
+        shutil.copyfile(core.find_font(), tmp / "_font.ttf")
         (tmp / "_sub.txt").write_text("Это вшитый субтитр для теста", encoding="utf-8")
         subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", f"testsrc2=s=960x540:r=25:d={dur:.2f}",
                         "-f", "lavfi", "-i", f"sine=f=110:d={dur:.2f}", "-i", "speech.wav", "-filter_complex",
@@ -562,23 +984,30 @@ def selftest_ai(out_path):
                         "[2:a][m]amix=inputs=2:normalize=0[a]", "-map", "[v]", "-map", "[a]",
                         "-c:v", "libx264", "-preset", "veryfast", "-c:a", "aac", "test.mp4"],
                        check=True, cwd=str(tmp), creationflags=core.NO_WINDOW)
-        opts = dict(DEFAULTS, model="Швидко", lang="Російська", mode="count", value=1, sep_model="Швидко (MDX-Net)",
-                    small_models=True, keep_work=False)
         core.MODELS["Швидко"] = "tiny"
-        folder = core.process_item(str(tmp / "test.mp4"), opts, log, lambda st, f: None, job)
-        part = folder / "Частина 01"
-        for p in sorted(part.iterdir()):
-            lines.append(f"{p.name}: {p.stat().st_size}")
-        info = core.ffprobe_info(part / "Частина 01.mp4")
+        opts = dict(DEFAULTS, model="Швидко", lang="Російська", mode="count", value=1,
+                    sep_model="Швидко (MDX-Net)", small_models=True)
+        folder = core.prepare_item(str(tmp / "test.mp4"), opts, log, lambda st, f: None, job)
+        p = core.load_project(folder)
+        lines.append(f"parts: {[(x['n'], x['status']) for x in p['parts']]}, lines: {len(p['lines'])}")
+        core.process_parts(folder, [1], opts, log, lambda st, f: None, job)
+        p = core.load_project(folder)
+        lines.append(f"after: {[(x['n'], x['status'], x.get('error')) for x in p['parts']]} voices={p.get('voices')}")
+        part = core.part_dir(folder, 1)
+        for f in sorted(part.iterdir()):
+            lines.append(f"{f.name}: {f.stat().st_size}")
+        info = core.ffprobe_info(core.part_video(folder, 1))
         lines.append(f"final: {info}")
         lines.append((part / "Текст.txt").read_text(encoding="utf-8")[:1500])
-        lines.append((part / "Опис для TikTok.txt").read_text(encoding="utf-8"))
-        if not (info["height"] == 1920 and info["audio"] and (part / "Нова озвучка.wav").exists()):
+        lines.append("emotions: " + ", ".join(str(ln.get("emotion")) for ln in p["lines"]))
+        if not (info["height"] == 1920 and info["audio"] and (part / "Нова озвучка.wav").exists()
+                and p["parts"][0]["status"] == "done"):
             ok = False
         for img_t in (1.0, 5.0):
-            subprocess.run(["ffmpeg", "-y", "-v", "error", "-ss", str(img_t), "-i", str(part / "Частина 01.mp4"),
-                            "-frames:v", "1", "-vf", "scale=360:-1", str(Path(out_path).with_name(f"frame_{int(img_t)}.jpg"))],
-                           creationflags=core.NO_WINDOW)
+            subprocess.run(["ffmpeg", "-y", "-v", "error", "-ss", str(img_t), "-i", str(core.part_video(folder, 1)),
+                            "-frames:v", "1", "-vf", "scale=360:-1",
+                            str(Path(out_path).with_name(f"frame_{int(img_t)}.jpg"))], creationflags=core.NO_WINDOW)
+        shutil.copyfile(core.part_video(folder, 1), Path(out_path).with_name("part1.mp4"))
     except Exception:
         ok = False
         lines.append(traceback.format_exc())

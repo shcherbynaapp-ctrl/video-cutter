@@ -282,9 +282,10 @@ def cmd_rewrite(job):
     speakers = job["speakers"]     # {"1": "male", ...}
     tok, model = load_llm(job)
     # стать мовців за змістом (дієслова, звертання) — надійніше за висоту голосу
-    if len(lines) >= 4:
+    glines = job.get("gender_lines") or lines
+    if job.get("decide_genders", True) and len(glines) >= 4:
         sample = {}
-        for l in lines:
+        for l in glines:
             if len(sample.setdefault(str(l["speaker"]), [])) < 25:
                 sample[str(l["speaker"])].append(l["text"])
         try:
@@ -437,18 +438,57 @@ def _boxes(ocr, img):
     return out
 
 
-def cmd_clean_subs(job):
-    import cv2
-    import numpy as np
+def _make_ocr():
+    """RapidOCR (лише детекція) — на відеокарті, якщо onnxruntime бачить CUDA."""
     from rapidocr_onnxruntime import RapidOCR
+    try:
+        import onnxruntime as ort
+        if "CUDAExecutionProvider" in ort.get_available_providers():
+            try:
+                o = RapidOCR(det_use_cuda=True)
+                log("Пошук тексту: відеокарта")
+                return o
+            except TypeError:
+                pass
+    except Exception:
+        pass
+    log("Пошук тексту: процесор")
+    return RapidOCR()
+
+
+def _gpu_fill(img, hole):
+    """Заповнення дір «push-pull» на відеокарті. img (B,3,H,W) 0..1, hole (B,1,H,W) 1 = замалювати."""
+    import torch.nn.functional as F
+    known = 1.0 - hole
+    pyr = [(img * known, known)]
+    x, w = pyr[0]
+    while min(x.shape[-2:]) > 4:
+        x = F.avg_pool2d(x, 2, ceil_mode=True)
+        w = F.avg_pool2d(w, 2, ceil_mode=True)
+        pyr.append((x, w))
+    x, w = pyr[-1]
+    cur = x / (w + 1e-6)
+    for x, w in reversed(pyr[:-1]):
+        up = F.interpolate(cur, size=x.shape[-2:], mode="bilinear", align_corners=False)
+        a = (w * 1.5).clamp(0, 1)
+        cur = (x / (w + 1e-6)) * a + up * (1 - a)
+    return img * known + cur * hole
+
+
+def cmd_clean_subs(job):
+    import numpy as np
+    import torch
+    import torch.nn.functional as F
     ff, src, dst = job["ffmpeg"], job["src"], job["out"]
     W, H, fps, dur = int(job["width"]), int(job["height"]), float(job["fps"]), float(job["duration"])
-    ocr = RapidOCR()
+    NW = 0x08000000 if os.name == "nt" else 0
+    dev = device()
+    ocr = _make_ocr()
     AW = 960
     sc = AW / W
     AH = int(round(H * sc / 2) * 2)
-    # ---- прохід 1: вибірка кадрів
-    n_s = int(min(300, max(20, dur / 2)))
+    # ---- прохід 1: вибірка кадрів — де є текст
+    n_s = int(min(240, max(24, dur / 1.5)))
     gh, gw = AH // 8 + 1, AW // 8 + 1
     occ = np.zeros((gh, gw), np.float32)
     hits = 0
@@ -456,7 +496,7 @@ def cmd_clean_subs(job):
         t = dur * (i + 0.5) / n_s
         raw = subprocess.run([ff, "-v", "error", "-ss", f"{t:.2f}", "-i", src, "-frames:v", "1",
                               "-vf", f"scale={AW}:{AH}", "-f", "rawvideo", "-pix_fmt", "bgr24", "-"],
-                             capture_output=True, creationflags=0x08000000 if os.name == "nt" else 0).stdout
+                             capture_output=True, creationflags=NW).stdout
         if len(raw) < AW * AH * 3:
             continue
         img = np.frombuffer(raw[:AW * AH * 3], np.uint8).reshape(AH, AW, 3)
@@ -465,7 +505,8 @@ def cmd_clean_subs(job):
             hits += 1
         for x0, y0, x1, y1 in bx:
             occ[int(y0) // 8:int(y1) // 8 + 1, int(x0) // 8:int(x1) // 8 + 1] += 1
-        prog(i + 1, n_s * 4)
+        if i % 6 == 0:
+            prog(i + 1, n_s * 5)
     frac = occ / max(1, n_s)
     static = frac > 0.45
     dyn = (frac > 0.04) & ~static
@@ -474,67 +515,82 @@ def cmd_clean_subs(job):
         log("Вшитого тексту не знайдено — пропускаю.")
         save(job, {"skipped": True})
         return
-    static_mask = np.zeros((H, W), np.uint8)
+    static_mask = torch.zeros((1, 1, H, W), device=dev)
     if static.any():
-        sm = cv2.resize(static.astype(np.uint8) * 255, (gw * 8, gh * 8), interpolation=cv2.INTER_NEAREST)
-        static_mask = cv2.resize(sm[:AH, :AW], (W, H), interpolation=cv2.INTER_NEAREST)
-        static_mask = cv2.dilate(static_mask, np.ones((9, 9), np.uint8))
+        sm = torch.from_numpy(static.astype(np.float32))[None, None].to(dev)
+        sm = F.interpolate(sm, size=(gh * 8, gw * 8), mode="nearest")[..., :AH, :AW]
+        static_mask = (F.interpolate(sm, size=(H, W), mode="nearest") > 0).float()
+        static_mask = F.max_pool2d(static_mask, 9, 1, 4)
         log("Знайдено ватермарку/постійний текст.")
     band = None
     if dyn.any():
-        ys, xs = np.where(dyn)
-        y0 = max(0, (ys.min() - 2) * 8)
-        y1 = min(AH, (ys.max() + 3) * 8)
-        band = (int(y0 / sc), int(y1 / sc))
+        ys, _ = np.where(dyn)
+        band = (int(max(0, (ys.min() - 2) * 8) / sc), int(min(AH, (ys.max() + 3) * 8) / sc))
         log(f"Смуга субтитрів: {band[0]}–{band[1]} з {H} пікс.")
-    # ---- прохід 2: усі кадри
-    K = 5
-    rd = subprocess.Popen([ff, "-v", "error", "-i", src, "-f", "rawvideo", "-pix_fmt", "bgr24", "-"],
-                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                          creationflags=0x08000000 if os.name == "nt" else 0)
+    rows = np.where(static_mask[0, 0].any(1).cpu().numpy())[0] if static.any() else np.zeros(0, int)
+    ys_all = list(band) if band else []
+    if rows.size:
+        ys_all += [int(rows.min()), int(rows.max()) + 1]
+    y_lo, y_hi = max(0, min(ys_all) - 16), min(H, max(ys_all) + 16)   # обробляємо лише цю смугу кадру
+    # ---- прохід 2: усі кадри (декодування на відеокарті, якщо вдасться)
+    def reader(hw):
+        return subprocess.Popen([ff, "-v", "error"] + (["-hwaccel", "cuda"] if hw else []) +
+                                ["-i", src, "-f", "rawvideo", "-pix_fmt", "bgr24", "-"],
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=NW)
+    fsz = W * H * 3
+    rd = reader(dev == "cuda")
+    first = rd.stdout.read(fsz)
+    if len(first) < fsz and dev == "cuda":
+        rd.kill()
+        rd = reader(False)
+        first = rd.stdout.read(fsz)
     venc = job.get("venc") or ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18"]
     wr = subprocess.Popen([ff, "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{W}x{H}",
                            "-r", f"{fps:.5f}", "-i", "-", "-i", src, "-map", "0:v", "-map", "1:a?",
                            "-c:a", "copy"] + venc + ["-pix_fmt", "yuv420p", dst],
-                          stdin=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                          creationflags=0x08000000 if os.name == "nt" else 0)
-    fsz = W * H * 3
+                          stdin=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=NW)
     total = max(1, int(dur * fps))
-    kern = np.ones((7, 7), np.uint8)
+    K = 8
+    st_roi = static_mask[..., y_lo:y_hi, :]
 
     def detect(frame):
-        m = np.zeros((H, W), np.uint8)
+        m = torch.zeros((1, 1, y_hi - y_lo, W), device=dev)
         if band is None:
             return m
-        y0, y1 = band
-        crop = frame[y0:y1]
-        cs = min(1.0, AW / W)
-        small = cv2.resize(crop, (int(W * cs), max(8, int((y1 - y0) * cs)))) if cs < 1 else crop
+        b0, b1 = band
+        crop = frame[b0:b1]
+        cs = min(1.0, 640 / W)
+        small = np.ascontiguousarray(crop[::max(1, int(round(1 / cs))), ::max(1, int(round(1 / cs)))])
+        ry, rx = crop.shape[0] / small.shape[0], crop.shape[1] / small.shape[1]
         for x0, by0, x1, by1 in _boxes(ocr, small):
-            cv2.rectangle(m, (int(x0 / cs) - 4, int(by0 / cs) + y0 - 4), (int(x1 / cs) + 4, int(by1 / cs) + y0 + 4),
-                          255, -1)
+            ya, yb = int(by0 * ry) + b0 - y_lo - 5, int(by1 * ry) + b0 - y_lo + 5
+            xa, xb = int(x0 * rx) - 5, int(x1 * rx) + 5
+            m[..., max(0, ya):max(0, yb), max(0, xa):max(0, xb)] = 1
         return m
 
-    def clean(frame, mask):
-        if not mask.any():
-            return frame
-        ys, xs = np.where(mask > 0)
-        pad = 12
-        y0, y1 = max(0, ys.min() - pad), min(H, ys.max() + pad)
-        x0, x1 = max(0, xs.min() - pad), min(W, xs.max() + pad)
-        roi, mr = frame[y0:y1, x0:x1], mask[y0:y1, x0:x1]
-        h2, w2 = max(2, (y1 - y0) // 2), max(2, (x1 - x0) // 2)
-        fill = cv2.inpaint(cv2.resize(roi, (w2, h2)), cv2.resize(mr, (w2, h2)), 4, cv2.INPAINT_TELEA)
-        fill = cv2.resize(fill, (x1 - x0, y1 - y0))
-        a = cv2.GaussianBlur(mr, (9, 9), 0).astype(np.float32)[..., None] / 255.0
-        out = frame.copy()
-        out[y0:y1, x0:x1] = (roi * (1 - a) + fill * a).astype(np.uint8)
-        return out
+    def clean(frames, mask):
+        if not bool(mask.any()):
+            return frames
+        roi = np.stack([f[y_lo:y_hi] for f in frames])
+        t = torch.from_numpy(roi).to(dev).permute(0, 3, 1, 2).float() / 255.0
+        hole = F.max_pool2d(mask, 7, 1, 3).expand(t.shape[0], 1, -1, -1)
+        filled = _gpu_fill(t, hole)
+        soft = F.avg_pool2d(hole, 9, 1, 4)
+        out = t * (1 - soft) + filled * soft
+        out = (out.clamp(0, 1) * 255).round().byte().permute(0, 2, 3, 1).cpu().numpy()
+        res = []
+        for f, o in zip(frames, out):
+            f = f.copy()
+            f[y_lo:y_hi] = o
+            res.append(f)
+        return res
 
-    buf, idx, prev_m = [], 0, None
+    buf, idx, prev_m, pending = [], 0, None, first
+    t0 = time.time()
     try:
         while True:
-            raw = rd.stdout.read(fsz)
+            raw = pending if pending is not None else rd.stdout.read(fsz)
+            pending = None
             end = len(raw) < fsz
             if not end:
                 buf.append(np.frombuffer(raw, np.uint8).reshape(H, W, 3))
@@ -542,15 +598,14 @@ def cmd_clean_subs(job):
                 cur_m = detect(buf[-1])
                 if prev_m is None:
                     prev_m = detect(buf[0])
-                dm = cv2.dilate(prev_m | cur_m, kern)
-                full = dm | static_mask
-                for f in buf:
-                    wr.stdin.write(clean(f, full).tobytes())
+                mask = torch.maximum(torch.maximum(prev_m, cur_m), st_roi)
+                for f in clean(buf, mask):
+                    wr.stdin.write(f.tobytes())
                 idx += len(buf)
                 prev_m = cur_m
                 buf = []
-                if idx % (K * 50) == 0:
-                    prog(total // 3 + idx, total + total // 3)
+                if idx % (K * 25) == 0:
+                    prog(total // 4 + idx, total + total // 4)
             if end:
                 break
     finally:
@@ -558,6 +613,7 @@ def cmd_clean_subs(job):
         rd.wait()
         wr.stdin.close()
         rc = wr.wait()
+    log(f"  субтитри: {idx} кадрів за {time.time() - t0:.0f} с ({idx / max(1e-3, time.time() - t0):.0f} к/с)")
     if rc != 0 or not os.path.exists(dst):
         raise RuntimeError(f"кодування не вдалося (код {rc})")
     save(job, {"skipped": False})
