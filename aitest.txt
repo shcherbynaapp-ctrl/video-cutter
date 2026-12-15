@@ -1,0 +1,58 @@
+Один раз встановлюю модулі ШІ (голоси, текст, озвучка, субтитри), ~1–2 ГБ…
+  Collecting torchaudio
+  Downloading torchaudio-2.11.1%2Bcpu-py3-none-win_amd64.whl (332 kB)
+  Successfully installed torchaudio-2.11.1+cpu
+  Successfully installed qwen-tts-0.1.1 rapidocr-onnxruntime-1.4.4
+  ERROR: pip's dependency resolver does not currently take into account all the packages that are installed. This behaviour is the source of the following depende
+  Successfully installed accelerate-1.12.0 huggingface_hub-0.36.2 hyperpyyaml-1.2.3 opencv-python-headless-5.1.0.95 psutil-7.2.2 pyclipper-1.4.0 regex-2026.12.10 
+  Перевірка: torch ********
+Warning: flash-attn is not installed. Will only run the manual PyTorch version. Please install flash-attn for faster inference.
+********
+ 
+2.15.0+cpu False
+  Модель озвучки: Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice (cpu). Перший раз — завантаження…
+    перша репліка за 27.5 с
+Папка: C:\Users\runneradmin\Desktop\Нарізки\test
+Розпізнаю текст (процесор)…
+Розпізнано фраз: 3
+Розділяю голос і музику…
+  DEVICE cpu
+  Модель голосів (ECAPA), вікон: 16, cpu
+    2 голоси: якість поділу 0.359
+  Голосів знайдено: 2
+Персонажі: S1 — чоловік, S2 — жінка
+Готово до обробки: 1 частин
+parts: [(1, 'new')], lines: 3
+  Пошук тексту: процесор
+  Знайдено ватермарку/постійний текст.
+  Смуга субтитрів: 320–528 з 540 пікс.
+    субтитри: 415 кадрів за 75 с (6 к/с)
+  Мовна модель: Qwen/Qwen3-0.6B (cpu). Перший раз — завантаження кількох ГБ…
+    повтор блоку (Extra data: line 6 column 4 (char 135))
+Голоси: S1 → Ryan, S2 → Serena
+  Модель озвучки: Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice (cpu). Перший раз — завантаження…
+    перша репліка за 23.1 с
+Не влазить у свій час реплік: 1 — скорочую (спроба 1)
+  Мовна модель: Qwen/Qwen3-0.6B (cpu). Перший раз — завантаження кількох ГБ…
+    скорочено реплік: 0 з 1
+  Модель озвучки: Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice (cpu). Перший раз — завантаження…
+    перша репліка за 21.6 с
+Частина 1/1: 00:00:00 – 00:00:17
+after: [(1, 'done', '')] voices={'1': 'Ryan', '2': 'Serena'}
+Голос оригіналу.wav: 2928318
+Музика без голосу.wav: 2928318
+Нова озвучка.wav: 1593678
+Обкладинка.jpg: 111386
+Опис для TikTok.txt: 399
+Скрипт для озвучки.txt: 1565
+Текст.txt: 433
+Частина 01.mp4: 3398657
+final: {'duration': 16.6, 'width': 1080, 'height': 1920, 'audio': True, 'fps': 25.0}
+test — Частина 1/1
+В оригіналі: 00:00:00 – 00:00:17 (тривалість 00:17)
+
+[00:00] S1 Ч: Привет, я так долго тебе искал, где-то была всё это время.
+[00:06] S2 Ж: Я ждал от тебя устарого моста, но ты так и не пришёл.
+[00:12] S1 Ч: Прости меня, больше я тебя никогда не оставлю.
+emotions: sad, sad, sad
+AITEST OK
