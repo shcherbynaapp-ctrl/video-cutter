@@ -215,11 +215,14 @@ REWRITE_SYS = """You are a professional dialogue editor and dubbing script write
 The input is a machine-translated, speech-recognized transcript of a {lang} dub of a drama.
 Rewrite each line into natural, vivid, grammatically correct {lang} that a voice actor can read aloud.
 Rules:
-- Output ONLY JSON: {{"lines": [{{"id": <id>, "speaker": <number>, "text": "<new text>"}}]}}
+- Output ONLY JSON: {{"lines": [{{"id": <id>, "speaker": <number>, "emotion": "<emotion>", "text": "<new text>"}}]}}
 - Exactly the same ids, same count, same order. Never merge, split, drop or add lines.
 - Keep the meaning and plot. Fix recognition errors, clumsy translation, wrong genders and word forms.
-- Each new text must have about the same length as the original (within 15% of its characters),
-  because it is dubbed over the same time slot.
+- HARD LIMIT: each new text must have at most "max_chars" characters (spaces included), because it is
+  dubbed into exactly the same time slot and the video must not stop. If the meaning does not fit,
+  say it shorter in your own words (drop filler words, use shorter synonyms). Do not go far below the limit
+  either: aim for 75-100% of max_chars.
+- "emotion": how the actor should say this line, one of: {emotions}. Judge from the content and context.
 - "speaker" is the voice number. Keep it, unless the content clearly shows the line belongs
   to another listed speaker (e.g. a man is addressed as "sister"). Use only listed speakers.
 - No stage directions, no speaker names inside the text, no emojis. Write numbers as words."""
@@ -234,6 +237,43 @@ Output ONLY JSON: {{"title": "...", "description": "...", "hashtags": ["#...", "
 - title: a short intriguing hook (max 60 characters), no hashtags, no quotes, no clickbait lies.
 - description: 1-2 sentences about what happens in this part, with a question to viewers.
 - hashtags: 3-5 narrow relevant hashtags (genre, theme), no generic #fyp."""
+
+
+EMOTIONS = ["neutral", "angry", "shouting", "whisper", "sad", "crying", "happy", "laughing", "tender",
+            "scared", "surprised", "cold", "excited", "pleading"]
+
+SHORTEN_SYS = """You shorten dubbing lines in {lang}. Each line is too long for its time slot.
+Rewrite each line so that it has at most "max_chars" characters (spaces included), keeping the meaning,
+the tone and natural spoken {lang}. Drop filler words, use shorter synonyms, simplify.
+Output ONLY JSON: {{"lines": [{{"id": <id>, "text": "<shorter text>"}}]}} with the same ids."""
+
+
+def cmd_shorten(job):
+    lang = job.get("language_name", "Russian")
+    lines = job["lines"]           # [{id, text, max_chars, context}]
+    tok, model = load_llm(job)
+    out = {}
+    CH = 15
+    for i in range(0, len(lines), CH):
+        ch = lines[i:i + CH]
+        payload = {"lines": [{"id": l["id"], "max_chars": l["max_chars"], "text": l["text"]} for l in ch]}
+        for attempt in range(2):
+            try:
+                j = parse_json(chat(tok, model, SHORTEN_SYS.format(lang=lang),
+                                    json.dumps(payload, ensure_ascii=False),
+                                    sum(len(l["text"]) for l in ch) + 40 * len(ch) + 100))
+                for x in j["lines"]:
+                    t = str(x.get("text", "")).strip()
+                    lid = int(x["id"])
+                    src = next((l for l in ch if l["id"] == lid), None)
+                    if src and t and len(t) < len(src["text"]) and len(t) > 0.3 * len(src["text"]):
+                        out[str(lid)] = t
+                break
+            except Exception as e:
+                log(f"  скорочення: повтор ({e})")
+        prog(min(len(lines), i + CH), len(lines))
+    log(f"  скорочено реплік: {len(out)} з {len(lines)}")
+    save(job, {"lines": out})
 
 
 def cmd_rewrite(job):
@@ -259,7 +299,7 @@ def cmd_rewrite(job):
         except Exception as e:
             log(f"  стать за змістом не визначено ({e})")
     spk_desc = ", ".join(f"{k} = {v}" for k, v in speakers.items())
-    sys_rw = REWRITE_SYS.format(lang=lang)
+    sys_rw = REWRITE_SYS.format(lang=lang, emotions=", ".join(EMOTIONS))
     out = {}
     CH = 20
     chunks = [lines[i:i + CH] for i in range(0, len(lines), CH)]
@@ -269,7 +309,8 @@ def cmd_rewrite(job):
     for ch in chunks:
         payload = {"title": job.get("title", ""), "speakers": spk_desc,
                    "previous_lines_for_context": prev[-4:],
-                   "lines": [{"id": l["id"], "speaker": l["speaker"], "text": l["text"]} for l in ch]}
+                   "lines": [{"id": l["id"], "speaker": l["speaker"], "max_chars": l.get("max_chars", 200),
+                              "text": l["text"]} for l in ch]}
         chars = sum(len(l["text"]) for l in ch)
         max_new = int(chars * 0.9) + 40 * len(ch) + 200
         res = None
@@ -288,16 +329,18 @@ def cmd_rewrite(job):
         for l in ch:
             new = (res or {}).get(l["id"])
             txt = str(new.get("text", "")).strip() if new else ""
-            ratio = len(txt) / max(1, len(l["text"]))
-            if not txt or ratio > 1.45 or ratio < 0.5:
+            if not txt or len(txt) < 0.3 * len(l["text"]):
                 txt = l["text"]
+            emo = str((new or {}).get("emotion", "neutral")).strip().lower()
+            if emo not in EMOTIONS:
+                emo = "neutral"
             spk = l["speaker"]
             try:
                 if new and int(new.get("speaker")) in valid_spk:
                     spk = int(new.get("speaker"))
             except (TypeError, ValueError):
                 pass
-            out[l["id"]] = {"text": txt, "speaker": spk}
+            out[l["id"]] = {"text": txt, "speaker": spk, "emotion": emo}
             prev.append({"speaker": spk, "text": txt})
         done += 1
         prog(done, total)
@@ -524,7 +567,7 @@ def main():
     cmd, jf = sys.argv[1], sys.argv[2]
     with open(jf, encoding="utf-8") as f:
         job = json.load(f)
-    {"speakers": cmd_speakers, "rewrite": cmd_rewrite, "tts": cmd_tts, "clean_subs": cmd_clean_subs}[cmd](job)
+    {"speakers": cmd_speakers, "rewrite": cmd_rewrite, "shorten": cmd_shorten, "tts": cmd_tts, "clean_subs": cmd_clean_subs}[cmd](job)
     print("DONE", flush=True)
 
 

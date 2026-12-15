@@ -164,20 +164,22 @@ def assign_voices(genders, male_first, female_first):
 
 def lines_text(lines, genders):
     g = {"male": "Ч", "female": "Ж"}
-    return "\n".join(f"[{ln['id']}] S{ln['speaker']} ({g.get(genders.get(ln['speaker']), '?')}): {ln['text']}"
-                     for ln in lines)
+    return "\n".join(f"[{ln['id']}] S{ln['speaker']} ({g.get(genders.get(ln['speaker']), '?')})"
+                     f"{' <' + ln['emotion'] + '>' if ln.get('emotion') else ''}: {ln['text']}" for ln in lines)
 
 
 def parse_lines_text(txt, lines):
     """Зворотний розбір «[id] S1 (Ч): текст» після ручної перевірки."""
     by_id = {ln["id"]: ln for ln in lines}
     for row in txt.splitlines():
-        m = re.match(r"\s*\[(\d+)\]\s*S(\d+)(?:\s*\([^)]*\))?\s*:\s*(.*)$", row)
+        m = re.match(r"\s*\[(\d+)\]\s*S(\d+)(?:\s*\([^)]*\))?(?:\s*<(\w+)>)?\s*:\s*(.*)$", row)
         if m and int(m.group(1)) in by_id:
             ln = by_id[int(m.group(1))]
             ln["speaker"] = int(m.group(2))
-            if m.group(3).strip():
-                ln["text"] = m.group(3).strip()
+            if m.group(3):
+                ln["emotion"] = m.group(3).lower()
+            if m.group(4).strip():
+                ln["text"] = m.group(4).strip()
     return lines
 
 
@@ -192,39 +194,71 @@ def _norm(w, target_db=-19.0):
     return w * (0.97 / pk) if pk > 0.97 else w
 
 
+def wav_seconds(path):
+    import wave
+    try:
+        with wave.open(str(path), "rb") as w:
+            return w.getnframes() / float(w.getframerate())
+    except Exception:
+        return 0.0
+
+
+def slots(plines, s, e):
+    """Скільки секунд є на кожну репліку частини: до початку наступної (або кінця частини)."""
+    out = {}
+    for i, ln in enumerate(plines):
+        nxt = plines[i + 1]["start"] if i + 1 < len(plines) else e
+        out[ln["id"]] = max(0.4, nxt - ln["start"] - 0.08)
+    return out
+
+
+MAX_TEMPO = 1.1      # непомітне прискорення
+HARD_TEMPO = 1.25    # лише якщо інакше не влазить зовсім
+
+
 def fit_part(plines, s, e, tts_wavs, log):
-    """Розставляє репліки на місця оригіналу. Повертає (голос[mono], заморозки[(t_rel, dur)], тривалість)."""
-    places, freezes, shift = [], [], 0.0
+    """Розставляє репліки на місця оригіналу без зупинки відео.
+    Повертає (голос[mono], [], тривалість) — відео не заморожується."""
+    total = e - s
+    places, cursor, late, fast = [], 0.0, 0, 0
     for i, ln in enumerate(plines):
         p = tts_wavs.get(ln["id"])
         if not p or not Path(p).exists():
             continue
         w = _norm(read_audio(p))
         rel = max(0.0, ln["start"] - s)
-        nxt = (plines[i + 1]["start"] - s) if i + 1 < len(plines) else (e - s)
-        avail = max(0.3, nxt - rel - 0.08)
+        start = max(rel, cursor + 0.04)
+        if start - rel > 0.25:
+            late += 1
+        nxt = (plines[i + 1]["start"] - s) if i + 1 < len(plines) else total
+        avail = max(0.3, min(nxt, total) - start - 0.06)
         d = w.size / SR
         if d > avail * 1.01:
-            tempo = min(1.2, d / avail)
+            tempo = min(MAX_TEMPO, d / avail)
+            if d / tempo > avail + 0.35:   # не влазить навіть з паузою → трохи швидше
+                tempo = min(HARD_TEMPO, d / avail)
+                fast += 1
             w = atempo(w, tempo)
             d = w.size / SR
-        place = rel + shift
-        if d > avail + 0.05:
-            extra = min(6.0, d - avail)
-            fpos = min(max(rel, ln["end"] - s), nxt)
-            freezes.append((round(fpos, 3), round(extra, 3)))
-            shift += extra
-        places.append((place, w))
-    total = (e - s) + sum(f[1] for f in freezes)
+        if start + d > total:              # кінець частини: не обрізати слова
+            tempo = min(1.35, d / max(0.3, total - start))
+            if tempo > 1.01:
+                w = atempo(w, tempo)
+            fade = min(w.size, int(0.08 * SR))
+            w = w[:int(max(0.0, total - start) * SR)]
+            if w.size > fade:
+                w[-fade:] *= np.linspace(1, 0, fade, dtype=np.float32)
+            d = w.size / SR
+        places.append((start, w))
+        cursor = start + d
     voice = np.zeros(int(total * SR) + SR, dtype=np.float32)
     for t, w in places:
         a = int(t * SR)
         b = min(voice.size, a + w.size)
         voice[a:b] += w[:b - a]
-    voice = voice[:int(total * SR)]
-    if freezes:
-        log(f"  заморожено кадрів: {len(freezes)} (разом {sum(f[1] for f in freezes):.1f} с)")
-    return voice, freezes, total
+    if late or fast:
+        log(f"  підгонка: зсунуто {late}, прискорено понад {MAX_TEMPO}× — {fast}")
+    return voice[:int(total * SR)], [], total
 
 
 def stretch_music(music, freezes, total):

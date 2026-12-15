@@ -13,6 +13,27 @@ EXTRAS_VERSION = "1"
 MALE_VOICES = ["Ryan", "Aiden", "Uncle_Fu", "Eric", "Dylan"]
 FEMALE_VOICES = ["Serena", "Vivian", "Ono_Anna", "Sohee"]
 TTS_INSTRUCT = "Speak naturally and expressively, like a professional voice actor dubbing a drama."
+EMOTION_INSTRUCT = {
+    "neutral": "Speak naturally in a calm conversational tone, like a voice actor dubbing a drama.",
+    "angry": "Speak angrily, tense and sharp, with irritation in the voice.",
+    "shouting": "Shout loudly with intense emotion.",
+    "whisper": "Whisper softly and secretively.",
+    "sad": "Speak sadly, quietly, with a heavy heart.",
+    "crying": "Speak while crying, with a trembling, broken voice.",
+    "happy": "Speak happily and warmly, with a smile in the voice.",
+    "laughing": "Speak with laughter in the voice, amused.",
+    "tender": "Speak tenderly and lovingly, soft and warm.",
+    "scared": "Speak fearfully, anxious and shaky.",
+    "surprised": "Speak with surprise and astonishment.",
+    "cold": "Speak coldly and arrogantly, detached and dismissive.",
+    "excited": "Speak excitedly and energetically.",
+    "pleading": "Speak pleadingly, begging, with desperation.",
+}
+FASTER = " Speak at a brisk, slightly faster pace."
+
+
+def instruct(emotion, fast=False):
+    return EMOTION_INSTRUCT.get(emotion or "neutral", EMOTION_INSTRUCT["neutral"]) + (FASTER if fast else "")
 
 
 def worker_path() -> Path:

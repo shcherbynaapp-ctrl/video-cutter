@@ -693,6 +693,18 @@ def process_item(item, opts, log, progress, job: Job) -> Path:
     n = len(parts)
     log(f"Частин: {n}")
     part_lines = [[ln for ln in lines if s - 0.01 <= ln["start"] < e] for s, e in parts]
+    slot = {}
+    for (s_, e_), pl in zip(parts, part_lines):
+        slot.update(dub.slots(pl, s_, e_))
+    rates = load_tts_rates()
+
+    def voices_now():
+        return dub.assign_voices(genders, opts.get("male_voice", ai.MALE_VOICES[0]),
+                                 opts.get("female_voice", ai.FEMALE_VOICES[0]))
+
+    def max_chars(ln, voices, k=1.0):
+        rate = rates.get(voices.get(ln["speaker"], ""), DEFAULT_RATE)
+        return max(6, int(slot.get(ln["id"], 2.0) * rate * dub.MAX_TEMPO * 0.97 * k))
 
     # 6. переписування тексту + SEO
     if lines:
@@ -702,9 +714,11 @@ def process_item(item, opts, log, progress, job: Job) -> Path:
         progress("Переписую текст", 0)
         try:
             spk = {str(k): v for k, v in genders.items()}
+            vnow = voices_now()
             res = ai.run("rewrite", {
                 "title": title, "language_name": LANG_NAMES.get(language, "Russian"), "speakers": spk,
-                "lines": [{"id": ln["id"], "speaker": ln["speaker"], "text": ln["text"]} for ln in lines],
+                "lines": [{"id": ln["id"], "speaker": ln["speaker"], "text": ln["text"],
+                           "max_chars": max_chars(ln, vnow)} for ln in lines],
                 "parts": [{"n": k, "ids": [ln["id"] for ln in pl]} for k, pl in enumerate(part_lines, 1)],
                 "small": opts.get("small_models", False)},
                 log, lambda f: progress("Переписую текст", f), job)
@@ -712,6 +726,7 @@ def process_item(item, opts, log, progress, job: Job) -> Path:
                 r = res["lines"].get(str(ln["id"]))
                 if r:
                     ln["text"], ln["speaker"] = r["text"], int(r["speaker"])
+                    ln["emotion"] = r.get("emotion", "neutral")
             for k, v in (res.get("genders") or {}).items():
                 if v in ("male", "female"):
                     genders[int(k)] = v
@@ -732,24 +747,50 @@ def process_item(item, opts, log, progress, job: Job) -> Path:
         for k in {ln["speaker"] for ln in lines} - set(genders):
             genders[k] = "male"
 
-    # 7. озвучка
+    # 7. озвучка: емоції + підгонка тексту під час (без зупинки відео)
     tts = {}
     if want_dub and ai_ok and lines:
-        voices = dub.assign_voices(genders, opts.get("male_voice", ai.MALE_VOICES[0]),
-                                   opts.get("female_voice", ai.FEMALE_VOICES[0]))
+        voices = voices_now()
         log("Озвучка: " + ", ".join(f"S{k} → {v}" for k, v in voices.items()))
         tdir = work / "tts"
         tdir.mkdir(exist_ok=True)
-        items = []
         for ln in lines:
-            out = tdir / f"{ln['id']:05d}.wav"
-            tts[ln["id"]] = out
-            items.append({"text": ln["text"], "voice": voices.get(ln["speaker"], ai.MALE_VOICES[0]),
-                          "instruct": ai.TTS_INSTRUCT, "out": str(out)})
-        progress("Озвучую", 0)
-        try:
+            tts[ln["id"]] = tdir / f"{ln['id']:05d}.wav"
+
+        def speak(todo, label, fast_ids=()):
+            items = [{"text": ln["text"], "voice": voices.get(ln["speaker"], ai.MALE_VOICES[0]),
+                      "instruct": ai.instruct(ln.get("emotion"), ln["id"] in fast_ids),
+                      "out": str(tts[ln["id"]])} for ln in todo]
+            for it in items:
+                Path(it["out"]).unlink(missing_ok=True)
+            progress(label, 0)
             ai.run("tts", {"items": items, "language": language, "small": opts.get("small_models", False)},
-                   log, lambda f: progress("Озвучую", f), job)
+                   log, lambda f: progress(label, f), job)
+
+        try:
+            speak(lines, "Озвучую")
+            learn_tts_rates(lines, tts, voices, rates)
+            for rnd in (1, 2):
+                long_ = [ln for ln in lines
+                         if dub.wav_seconds(tts[ln["id"]]) > slot.get(ln["id"], 99) * dub.MAX_TEMPO + 0.05]
+                if not long_:
+                    break
+                log(f"Не влазить у свій час реплік: {len(long_)} — скорочую (спроба {rnd})")
+                if want_rewrite:
+                    k = 0.9 if rnd == 1 else 0.8
+                    res = ai.run("shorten", {
+                        "language_name": LANG_NAMES.get(language, "Russian"), "small": opts.get("small_models", False),
+                        "lines": [{"id": ln["id"], "text": ln["text"],
+                                   "max_chars": max(6, min(len(ln["text"]) - 1, int(
+                                       len(ln["text"]) * slot.get(ln["id"], 2.0) * dub.MAX_TEMPO * k
+                                       / max(0.1, dub.wav_seconds(tts[ln["id"]])))))} for ln in long_]},
+                        log, lambda f: progress("Скорочую довгі репліки", f), job)
+                    for ln in long_:
+                        if str(ln["id"]) in res.get("lines", {}):
+                            ln["text"] = res["lines"][str(ln["id"])]
+                speak(long_, f"Переозвучую довгі репліки ({rnd})", fast_ids={ln["id"] for ln in long_})
+                if not want_rewrite:
+                    break
         except Cancelled:
             raise
         except Exception as e:
@@ -802,6 +843,35 @@ def process_item(item, opts, log, progress, job: Job) -> Path:
         src.unlink(missing_ok=True)
     progress("Готово", 1)
     return folder
+
+
+DEFAULT_RATE = 14.0   # символів за секунду (оцінка до першого заміру)
+
+
+def load_tts_rates():
+    try:
+        return json.loads((data_dir() / "tts_rates.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def learn_tts_rates(lines, tts, voices, rates):
+    """Запам'ятовує реальний темп кожного голосу (символів/с) для точнішого ліміту тексту."""
+    acc = {}
+    for ln in lines:
+        d = __import__("dub").wav_seconds(tts[ln["id"]])
+        if d > 0.8:
+            v = voices.get(ln["speaker"])
+            c, t = acc.get(v, (0, 0.0))
+            acc[v] = (c + len(ln["text"]), t + d)
+    for v, (c, t) in acc.items():
+        if t > 5:
+            r = c / t
+            rates[v] = round(0.5 * rates[v] + 0.5 * r, 2) if v in rates else round(r, 2)
+    try:
+        (data_dir() / "tts_rates.json").write_text(json.dumps(rates), encoding="utf-8")
+    except OSError:
+        pass
 
 
 LANG_NAMES = {"ru": "Russian", "uk": "Ukrainian", "en": "English", "de": "German", "fr": "French",
